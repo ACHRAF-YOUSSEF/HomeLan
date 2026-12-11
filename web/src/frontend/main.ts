@@ -1,0 +1,147 @@
+import "./styles.css";
+import { store } from "./store";
+import { iconSvg, toast } from "./ui";
+import type { ViewModule } from "./view-types";
+
+// Only the shell's own icons are imported here; each view imports its own.
+import { ShieldCheck, Waypoints } from "lucide";
+
+const VIEWS: Record<string, ViewModule> = {};
+
+async function registerViews(): Promise<void> {
+    const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, audit] =
+        await Promise.all([
+            import("./views/overview"), import("./views/devices"), import("./views/scanner"),
+            import("./views/ports"), import("./views/management"), import("./views/bandwidth"),
+            import("./views/topology"), import("./views/monitoring"), import("./views/history"),
+            import("./views/router"), import("./views/audit"),
+        ]);
+    for (const mod of [overview.default, devices.default, scanner.default, ports.default, management.default, bandwidth.default, topology.default, monitoring.default, history.default, router.default, audit.default]) {
+        VIEWS[mod.id] = mod;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function currentViewId(): string {
+    const hash = location.hash.replace(/^#\/?/, "");
+    return VIEWS[hash]?.id ?? "overview";
+}
+
+function renderApp(root: HTMLElement): void {
+    const state = store.state;
+    const viewId = currentViewId();
+    const module = VIEWS[viewId];
+    if (!module) { location.hash = "#/overview"; return; }
+
+    root.innerHTML = `
+        <div class="shell">
+            ${renderSidebar(viewId)}
+            <div class="main">
+                <header class="topbar">
+                    <button class="btn btn-ghost menu-btn" data-act="menu" aria-label="Toggle navigation">${iconSvg(Waypoints, "", 18)}</button>
+                    <h2>${module.title}</h2>
+                    <span class="live-dot ${state.sseConnected ? "on" : ""}" title="${state.sseConnected ? "Live updates connected" : "Offline"}"></span>
+                    <button class="btn btn-sm btn-ghost" data-act="logout">Sign out</button>
+                </header>
+                <section class="view">${module.render(state)}</section>
+            </div>
+        </div>`;
+
+    module.bind?.(root);
+}
+
+function renderSidebar(activeId: string): string {
+    const items = Object.values(VIEWS)
+        .map((v) => `<a class="nav-item ${v.id === activeId ? "active" : ""}" href="#/${v.id}">${iconSvg(v.icon)}<span>${v.title}</span></a>`)
+        .join("");
+    const watch = store.state.watch;
+    return `
+        <aside class="sidebar">
+            <div class="brand">
+                <span class="logo">${iconSvg(ShieldCheck, "", 26)}</span>
+                <div><h1>PortWatch</h1><small>network administration</small></div>
+            </div>
+            ${items}
+            <div class="sidebar-footer">
+                ${watch?.phase === "running" ? `<span class="badge online">monitoring ${escSub(watch.subnet ?? "")}</span>` : `<span class="badge">monitoring off</span>`}
+            </div>
+        </aside>`;
+}
+
+function escSub(text: string): string {
+    return text.length > 14 ? `${text.slice(0, 13)}…` : text;
+}
+
+function renderLogin(root: HTMLElement): void {
+    root.innerHTML = `
+        <div class="login-wrap">
+            <form class="login-card" data-act="login-form">
+                <h1>${iconSvg(ShieldCheck, "", 24)} PortWatch</h1>
+                <p>Sign in with the admin password to manage your network.</p>
+                <div class="field">
+                    <label for="password">Admin password</label>
+                    <input id="password" class="input" type="password" autocomplete="current-password" autofocus />
+                </div>
+                <button class="btn btn-primary" type="submit" style="width:100%">Sign in</button>
+            </form>
+        </div>`;
+
+    root.querySelector<HTMLFormElement>('[data-act="login-form"]')?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const password = String(root.querySelector<HTMLInputElement>("#password")?.value ?? "");
+        try {
+            await store.login(password);
+            toast("Signed in");
+            await boot();
+        } catch (error) {
+            toast((error as Error).message, "error", 6000);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Boot + global actions
+// ---------------------------------------------------------------------------
+
+let renderRoot: HTMLElement;
+
+async function boot(): Promise<void> {
+    if (store.state.token) {
+        try { await store.bootstrap(); } catch (error) { toast((error as Error).message, "error"); }
+    }
+    render();
+}
+
+function render(): void {
+    if (!store.state.token) { renderLogin(renderRoot); return; }
+    renderApp(renderRoot);
+}
+
+document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    const action = target?.closest<HTMLElement>("[data-act]")?.dataset.act;
+    if (!action) return;
+
+    if (action === "logout") void store.logout().then(() => render());
+    else if (action === "menu") document.querySelector(".sidebar")?.classList.toggle("open");
+});
+
+// Close mobile drawer on navigation.
+window.addEventListener("hashchange", () => {
+    document.querySelector(".sidebar")?.classList.remove("open");
+    render();
+});
+
+store.subscribe(() => {
+    // Skip live re-renders while the user is typing into a form field.
+    const active = document.activeElement;
+    if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) return;
+    render();
+});
+
+renderRoot = document.getElementById("root") as HTMLElement;
+await registerViews();
+await boot();

@@ -1,0 +1,17 @@
+{
+  "name": "portwatch-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bun backend + dashboard for the PortWatch network administration platform",
+  "scripts": {
+    "dev": "bun run build:web && bun run start",
+    "start": "bun src/server/main.ts",
+    "build:web": "bun build src/frontend/main.ts --outdir public/dist --target browser --minify",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "lucide": "^1.89.0"
+  }
+}

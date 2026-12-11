@@ -1,0 +1,13 @@
+# Rust
+/target/
+
+# Bun backend + frontend build output
+/web/node_modules/
+/web/public/dist/
+
+# Runtime state (device inventory, groups, router credentials — never commit)
+/data/
+/web/data/
+
+# OS noise
+.DS_Store

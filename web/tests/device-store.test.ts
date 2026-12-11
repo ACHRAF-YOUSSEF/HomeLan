@@ -1,0 +1,157 @@
+import { describe, expect, test } from "bun:test";
+import { DeviceStore } from "../src/services/device-store";
+import type { DeviceOverlay, ScannedDevice } from "../src/shared/types";
+
+const T0 = "2026-01-01T00:00:00.000Z";
+const T1 = "2026-01-01T00:05:00.000Z";
+const T2 = "2026-01-01T00:10:00.000Z";
+
+function dev(ip: string, hostname: string | null = null, mac: string | null = null): ScannedDevice {
+    return { ip, hostname, mac };
+}
+
+describe("DeviceStore.applyScan merge semantics", () => {
+    test("a brand-new sweep registers the device and reports it as added + newly reachable", () => {
+        const store = new DeviceStore();
+        const report = store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5", "host-a", "aa:bb:cc:dd:ee:ff")]);
+
+        expect(report.added).toHaveLength(1);
+        expect(report.newlyReachable).toEqual(["10.0.0.5"]);
+        expect(report.wentOffline).toHaveLength(0);
+
+        const record = store.get("10.0.0.5");
+        expect(record).toBeDefined();
+        expect(record?.hostname).toBe("host-a");
+        expect(record?.reachable).toBe(true);
+        expect(record?.firstSeen).toBe(T0);
+        expect(record?.lastScanSubnet).toBe("10.0.0.0/24");
+    });
+
+    test("absence from a later sweep of the SAME subnet marks offline but never deletes", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5"), dev("10.0.0.6")]);
+
+        const report = store.applyScan("10.0.0.0/24", T1, [dev("10.0.0.6")]);
+
+        expect(report.wentOffline).toEqual(["10.0.0.5"]);
+        // Offline ≠ deleted: the registry still knows about it, with stale data intact.
+        const record = store.get("10.0.0.5");
+        expect(record).toBeDefined();
+        expect(record?.reachable).toBe(false);
+        expect(record?.lastSeen).toBe(T0);
+    });
+
+    test("a sweep of a DIFFERENT subnet leaves out-of-scope devices untouched", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]);
+
+        const report = store.applyScan("192.168.9.0/24", T1, [dev("192.168.9.2")]);
+
+        expect(report.wentOffline).toHaveLength(0);
+        expect(store.get("10.0.0.5")?.reachable).toBe(true);
+    });
+
+    test("hostname changes are reported and stored", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5", "old-name")]);
+
+        const report = store.applyScan("10.0.0.0/24", T1, [dev("10.0.0.5", "new-name")]);
+
+        expect(report.changedFields).toContain("10.0.0.5:hostname");
+        expect(store.get("10.0.0.5")?.hostname).toBe("new-name");
+        expect(store.get("10.0.0.5")?.lastSeen).toBe(T1);
+    });
+
+    test("admin overlays are applied when a device is first seen", () => {
+        const overlays = new Map<string, DeviceOverlay>([["10.0.0.7", { name: "Lab Laptop", trusted: true }]]);
+        const store = new DeviceStore(overlays);
+
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.7")]);
+
+        const record = store.get("10.0.0.7");
+        expect(record?.name).toBe("Lab Laptop");
+        expect(record?.trusted).toBe(true);
+    });
+});
+
+describe("DeviceStore overlay / control fields", () => {
+    test("setOverlay reflects immediately and null-clears the display name", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]);
+
+        store.setOverlay("10.0.0.5", { name: "Workstation", category: "computer" });
+        expect(store.get("10.0.0.5")?.name).toBe("Workstation");
+        expect(store.get("10.0.0.5")?.category).toBe("computer");
+
+        store.setOverlay("10.0.0.5", { name: null });
+        expect(store.get("10.0.0.5")?.name).toBeNull();
+
+        store.setOverlay("10.0.0.5", { trusted: true });
+        expect(store.get("10.0.0.5")?.trusted).toBe(true);
+    });
+
+    test("setOverlay for an unknown IP is a no-op, not an error", () => {
+        const store = new DeviceStore();
+        expect(() => store.setOverlay("9.9.9.9", { name: "ghost" })).not.toThrow();
+        expect(store.get("9.9.9.9")).toBeUndefined();
+    });
+
+    test("internet access and open ports only apply to known devices", () => {
+        const store = new DeviceStore();
+        expect(store.setInternetAccess("10.0.0.5", "blocked")).toBe(false);
+        expect(store.setOpenPorts("10.0.0.5", [22, 80])).toBe(false);
+
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]);
+        expect(store.setInternetAccess("10.0.0.5", "blocked", "blocked by admin")).toBe(true);
+        expect(store.get("10.0.0.5")?.internetAccess).toBe("blocked");
+        expect(store.get("10.0.0.5")?.blockReason).toBe("blocked by admin");
+        expect(store.setOpenPorts("10.0.0.5", [22, 80])).toBe(true);
+        expect(store.get("10.0.0.5")?.openPorts).toEqual([22, 80]);
+    });
+
+    test("list() sorts by IPv4 octet order, not lexicographically", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.9"), dev("10.0.0.12"), dev("10.0.0.2")]);
+        expect(store.list().map((d) => d.ip)).toEqual(["10.0.0.2", "10.0.0.9", "10.0.0.12"]);
+    });
+});
+
+describe("DeviceStore.mergeRouterClients (router-sourced enrichment)", () => {
+    test("adds a device the scanner never saw, marked reachable via router evidence", () => {
+        const store = new DeviceStore();
+        const merged = store.mergeRouterClients([{ ip: "192.168.0.77", mac: "aa:bb:cc:11:22:33", name: "printer" }]);
+
+        expect(merged.added).toBe(1);
+        const record = store.get("192.168.0.77");
+        expect(record?.reachable).toBe(true);
+        expect(record?.hostname).toBe("printer");
+        expect(record?.mac).toBe("AA:BB:CC:11:22:33");
+        // Router data is not a sweep scope — never tie it to a subnet.
+        expect(record?.lastScanSubnet).toBeNull();
+    });
+
+    test("enriches known devices without disturbing scan-derived reachability", () => {
+        const store = new DeviceStore();
+        store.applyScan("192.168.0.0/24", T0, [dev("192.168.0.5")]); // seen, no mac/hostname
+
+        const merged = store.mergeRouterClients([{ ip: "192.168.0.5", mac: "de:ad:be:ef:00:01", name: "known-host" }]);
+        expect(merged.enriched).toBe(1);
+
+        const record = store.get("192.168.0.5");
+        expect(record?.mac).toBe("DE:AD:BE:EF:00:01");
+        expect(record?.hostname).toBe("known-host");
+        expect(record?.lastSeen).toBe(T0); // scan evidence untouched
+
+        // Absence from the router list is weak evidence: nothing goes offline.
+        const again = store.mergeRouterClients([]);
+        expect(again.added).toBe(0);
+        expect(store.get("192.168.0.5")?.reachable).toBe(true);
+    });
+
+    test("skips rows with neither ip nor mac", () => {
+        const store = new DeviceStore();
+        const merged = store.mergeRouterClients([{ name: "ghost" }, { ip: null, mac: null }]);
+        expect(merged.added).toBe(0);
+        expect(store.list()).toHaveLength(0);
+    });
+});

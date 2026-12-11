@@ -1,0 +1,334 @@
+/**
+ * Domain types shared by the Bun backend, its tests and the browser bundle.
+ * Everything that crosses the wire is described here so server and frontend
+ * can never drift apart silently.
+ */
+
+// ---------------------------------------------------------------------------
+// Devices
+// ---------------------------------------------------------------------------
+
+export type DeviceCategory =
+  | "computer"
+  | "smartphone"
+  | "tablet"
+  | "printer"
+  | "iot"
+  | "router"
+  | "unknown";
+
+/**
+ * Internet-access state as reported by the router integration. `unknown`
+ * means "no source of truth connected" — never assume a device is online or
+ * blocked without evidence (spec: distinguish measured from unavailable).
+ */
+export type InternetAccessState = "unknown" | "online" | "blocked";
+
+/** Connection state derived from live scans. */
+export type ConnectionStatus = "online" | "offline" | "never_seen";
+
+export interface DeviceRecord {
+  /** IPv4 address — the stable identity key for a local-network device. */
+  ip: string;
+  hostname?: string | null;
+  mac?: string | null;
+  /** Vendor guess from a MAC OUI table; heuristic, always labelled in UI. */
+  vendor?: string | null;
+  /** Admin-assigned display name (overrides nothing else; purely additive). */
+  name?: string | null;
+  category: DeviceCategory;
+  trusted: boolean;
+  firstSeen: string;
+  lastSeen: string;
+  reachable: boolean;
+  connectionStatus: ConnectionStatus;
+  internetAccess: InternetAccessState;
+  /** Set when the router reports a block, or after a local block succeeded. */
+  blockReason?: string | null;
+  /** Open TCP ports found by an explicit port scan of this device, if any. */
+  openPorts?: number[] | null;
+  lastScanSubnet?: string | null;
+}
+
+/** Minimal per-device shape the Rust CLI reports on every discovery sweep. */
+export interface ScannedDevice {
+  ip: string;
+  hostname?: string | null;
+  mac?: string | null;
+}
+
+/** Result of merging one scan into the device store (drives live events). */
+export interface ScanMergeReport {
+  subnet: string;
+  scannedAt: string;
+  total: number;
+  added: ScannedDevice[];
+  newlyReachable: string[];
+  wentOffline: string[];
+  changedFields: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Host network information (Rust `info --json`)
+// ---------------------------------------------------------------------------
+
+export interface NetworkInterface {
+  name: string;
+  address: string;
+  netmask?: string | null;
+}
+
+export interface NetworkInfo {
+  localIp?: string | null;
+  gateway?: { address: string; interface: string } | null;
+  interfaces: NetworkInterface[];
+}
+
+// ---------------------------------------------------------------------------
+// Rust CLI results (shapes produced by `--json` flags)
+// ---------------------------------------------------------------------------
+
+export interface DiscoverResult {
+  subnet: string;
+  scanned_at: string;
+  device_count: number;
+  devices: Array<{ ip: string; hostname?: string | null; mac?: string | null }>;
+  changes_since_previous_scan?: { added: string[]; removed: string[] } | null;
+}
+
+export interface PortScanRequest {
+  host: string;
+  ports: number[];
+  timeoutSeconds?: number;
+}
+
+export interface PortScanResult {
+  host: string;
+  timeout_seconds: number;
+  duration_ms: number;
+  open_count: number;
+  results: Array<{ port: number; open: boolean }>;
+}
+
+// ---------------------------------------------------------------------------
+// History (mirrors the Rust history.json document)
+// ---------------------------------------------------------------------------
+
+export interface HistoryScan {
+  timestamp: string;
+  subnet: string;
+  devices: ScannedDevice[];
+}
+
+export interface HistoryDocument {
+  scans: HistoryScan[];
+}
+
+// ---------------------------------------------------------------------------
+// Watch / monitoring
+// ---------------------------------------------------------------------------
+
+export type WatchPhase = "stopped" | "running" | "paused";
+
+export interface WatchStatus {
+  phase: WatchPhase;
+  subnet?: string | null;
+  intervalSeconds?: number;
+  timeoutSeconds?: number;
+  lastScanAt?: string | null;
+  lastError?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Device management (inventory overlay, groups, schedules)
+// ---------------------------------------------------------------------------
+
+export interface DeviceOverlay {
+  name?: string;
+  category?: DeviceCategory;
+  trusted?: boolean;
+}
+
+export type DeviceGroup = { id: string; name: string; memberIps: string[] };
+
+export interface ScheduledAction {
+  id: string;
+  ip: string;
+  action: "block" | "unblock";
+  /** Epoch ms at which the action fires. */
+  atMs: number;
+  createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Router integration
+// ---------------------------------------------------------------------------
+
+/**
+ * Capability flags — every control operation first checks its capability and
+ * returns an explicit "unavailable" result instead of pretending success when
+ * the connected router/AP does not support it.
+ */
+export interface RouterCapabilities {
+  clients: boolean;
+  trafficStats: boolean;
+  internetControl: boolean;
+  bandwidthLimit: boolean;
+}
+
+export interface RouterClientInfo {
+  ip?: string | null;
+  mac?: string | null;
+  name?: string | null;
+  online?: boolean | null;
+  /** Connection medium as reported by the router, e.g. "wired"/"wireless"; null when unknown. */
+  connection?: string | null;
+}
+
+export interface TrafficSample {
+  clientId?: string | null;
+  receivedBytes: number;
+  sentBytes: number;
+  timestamp: string;
+}
+
+export type RouterProviderId = "openwrt" | "tplink";
+
+export interface RouterConfig {
+  provider: RouterProviderId;
+  baseUrl: string;
+  username: string;
+  password?: string;
+  /**
+   * Write-side router control is opt-in for every provider that can change
+   * configuration (OpenWrt firewall rules, TP-Link access-control/blacklist
+   * entries): misused writes can lock an administrator out of the device, so
+   * it must be explicitly enabled by the operator who owns that risk. Reads
+   * and client discovery are unaffected by this flag.
+   */
+  enableFirewallControl?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Router diagnostics (TP-Link milestone report + provider-wide shape)
+// ---------------------------------------------------------------------------
+
+/**
+ * Honest per-probe outcome. `needs_testing` means the endpoint exists but its
+ * exact response shape or effect has not been verified on this hardware yet —
+ * operations depending on it stay disabled until an operator confirms them.
+ */
+export type DiagnosticStatus = "verified" | "needs_testing" | "unsupported" | "error";
+
+export interface DiagnosticCheck {
+  id: string;
+  label: string;
+  status: DiagnosticStatus;
+  /** Human-readable evidence or failure reason (never contains credentials). */
+  detail?: string | null;
+  httpStatus?: number | null;
+  durationMs?: number;
+  /** True when the probe required an authenticated session. */
+  requiresAuth?: boolean;
+}
+
+export interface RouterFingerprint {
+  model?: string | null;
+  hardwareVersion?: string | null;
+  firmwareVersion?: string | null;
+  uiType?: string | null;
+}
+
+export interface RouterDiagnosticsReport {
+  generatedAt: string;
+  providerId: string;
+  baseUrl: string;
+  authenticated: boolean;
+  fingerprint?: RouterFingerprint | null;
+  checks: DiagnosticCheck[];
+  summary: { verified: number; needsTesting: number; unsupported: number; errors: number };
+  /** Operational notes the UI should surface verbatim. */
+  notes?: string[];
+}
+
+/** Credential-free view of the stored router configuration (never secrets). */
+export interface RouterConfigView {
+  provider: RouterConfig["provider"];
+  baseUrl: string;
+  username: string;
+  enableFirewallControl: boolean;
+  hasPassword: boolean;
+}
+
+export interface RouterStatus {
+  configured: boolean;
+  providerId?: string | null;
+  connected: boolean;
+  reachable: boolean;
+  capabilities?: RouterCapabilities | null;
+  message?: string | null;
+  lastCheckedAt?: string | null;
+  /** Included in every status report (REST + SSE) so live updates never
+      leave the connection form without its config context. */
+  config?: RouterConfigView | null;
+}
+
+// ---------------------------------------------------------------------------
+// Audit + auth + SSE
+// ---------------------------------------------------------------------------
+
+export interface AuditEntry {
+  timestamp: string;
+  actor: string;
+  action: string;
+  target?: { ip: string; name?: string } | null;
+  detail: string;
+  result: "ok" | "error";
+  error?: string | null;
+}
+
+export interface LoginResponse {
+  token: string;
+  expiresAtMs: number;
+}
+
+export interface ControlEventPayload {
+  ip: string;
+  action: "block" | "unblock" | "schedule";
+  state?: InternetAccessState;
+  reason?: string | null;
+  ok: boolean;
+}
+
+export type ServerEvent =
+  | { type: "scan"; payload: ScanMergeReport }
+  | { type: "watch_state"; payload: WatchStatus }
+  | { type: "audit"; payload: AuditEntry }
+  | { type: "router_status"; payload: RouterStatus }
+  | { type: "control"; payload: ControlEventPayload }
+  | { type: "inventory_changed" };
+
+/** Errors carry a machine-readable code so the frontend can react to them. */
+export type ApiErrorCode =
+  | "bad_request"
+  | "unauthorized"
+  // Router-side credential gap (e.g. TP-Link needs its admin password).
+  // Distinct from "unauthorized" so clients never mistake it for a
+  // dashboard session expiry and sign the operator out.
+  | "router_auth_required"
+  | "not_found"
+  | "conflict"
+  | "unsupported_operation"
+  | "router_unreachable"
+  | "internal";
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: ApiErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>PortWatch</title>
+  <link rel="stylesheet" href="/dist/main.css" />
+  <script type="module">
+    // Import graph entry; built to /dist/main.js by `bun run build:web`.
+    import("/dist/main.js").catch((e) => {
+      document.getElementById("root").innerHTML =
+        '<p style="color:#f87171;padding:2rem">Failed to load app bundle. Run <code>bun run dev</code> in <code>web/</code>. ' + String(e) + "</p>";
+    });
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>
