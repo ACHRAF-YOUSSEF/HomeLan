@@ -78,6 +78,58 @@ describe("DeviceStore.applyScan merge semantics", () => {
     });
 });
 
+describe("DeviceStore OUI enrichment (commit I)", () => {
+    test("an engine-supplied vendor wins over the TypeScript fallback table", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [
+            // 00:16:CB is Apple in the fallback table; the engine overrides it.
+            { ip: "10.0.0.5", hostname: null, mac: "00:16:CB:11:22:33", vendor: "Engine-resolved vendor" },
+        ]);
+        expect(store.get("10.0.0.5")?.vendor).toBe("Engine-resolved vendor");
+    });
+
+    test("without an engine vendor the fallback fills known prefixes; unknowns stay null", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [
+            { ip: "10.0.0.5", mac: "B8:27:EB:AA:BB:CC" },
+            { ip: "10.0.0.6", mac: "01:23:45:67:89:AB" }, // not in the fallback table
+        ]);
+        expect(store.get("10.0.0.5")?.vendor).toBe("Raspberry Pi");
+        expect(store.get("10.0.0.6")?.vendor).toBeNull();
+    });
+
+    test("a MAC change refreshes both vendor (engine-preferred) and the LAA bit", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: "B8:27:EB:00:00:01" }]);
+        expect(store.get("10.0.0.5")?.vendor).toBe("Raspberry Pi");
+        expect(store.get("10.0.0.5")?.macLocal).toBe(false);
+
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.5", mac: "F2:AA:BB:CC:DD:EE", vendor: "TP-Link Systems Inc." }]);
+        const record = store.get("10.0.0.5");
+        expect(record?.vendor).toBe("TP-Link Systems Inc."); // engine wins on change too
+        expect(record?.macLocal).toBe(true);
+    });
+
+    test("macLocal reflects the IEEE bit: set on new sightings, undefined without a MAC", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [
+            { ip: "10.0.0.5", mac: "02:11:22:33:44:55" }, // locally administered
+            { ip: "10.0.0.6", mac: "00:11:22:33:44:55" }, // universally administered
+            { ip: "10.0.0.7" }, // no MAC: the field makes no claim
+        ]);
+        expect(store.get("10.0.0.5")?.macLocal).toBe(true);
+        expect(store.get("10.0.0.6")?.macLocal).toBe(false);
+        expect(store.get("10.0.0.7")?.macLocal).toBeUndefined();
+    });
+
+    test("router enrichment computes the LAA bit for MACs it supplies", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]); // no MAC yet
+        store.mergeRouterClients([{ ip: "10.0.0.5", mac: "de:ad:be:ef:00:01" }]); // LAA bit set
+        expect(store.get("10.0.0.5")?.macLocal).toBe(true);
+    });
+});
+
 describe("DeviceStore overlay / control fields", () => {
     test("setOverlay reflects immediately and null-clears the display name", () => {
         const store = new DeviceStore();
@@ -237,5 +289,36 @@ describe("DeviceStore write-through persistence", () => {
         const added = devices.get("10.0.0.99");
         expect(added?.hostname).toBe("router-only");
         expect(added?.lastScanSubnet).toBeNull(); // router evidence is not sweep scope
+    });
+
+    test("vendor and the locally-administered bit survive a scan round trip through SQLite", () => {
+        const { db, store, make } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [
+            { ip: "10.0.0.5", mac: "F2:AA:BB:CC:DD:EE", vendor: "TP-Link Systems Inc." },
+            { ip: "10.0.0.6", mac: "B8:27:EB:00:00:01" },
+            { ip: "10.0.0.7" },
+        ]);
+
+        const devices = new DeviceRepo(db);
+        const laa = devices.get("10.0.0.5");
+        expect(laa?.vendor).toBe("TP-Link Systems Inc.");
+        expect(laa?.macLocal).toBe(true);
+        expect(devices.get("10.0.0.6")?.macLocal).toBe(false);
+        expect(devices.get("10.0.0.7")?.macLocal).toBeUndefined(); // no MAC, no claim
+
+        // Survives restart: rehydration reads the attribute back.
+        const revived = make().get("10.0.0.5");
+        expect(revived?.vendor).toBe("TP-Link Systems Inc.");
+        expect(revived?.macLocal).toBe(true);
+    });
+
+    test("router enrichment writes mac_local alongside the MAC it supplies", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]); // no MAC yet
+        store.mergeRouterClients([{ ip: "10.0.0.5", mac: "de:ad:be:ef:00:01" }]); // LAA bit set
+
+        const record = new DeviceRepo(db).get("10.0.0.5");
+        expect(record?.mac).toBe("DE:AD:BE:EF:00:01");
+        expect(record?.macLocal).toBe(true);
     });
 });

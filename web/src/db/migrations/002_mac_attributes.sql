@@ -1,0 +1,12 @@
+-- 002_mac_attributes.sql — Phase 2 (commit I): MAC provenance attributes.
+--
+-- mac_local mirrors the IEEE locally-administered bit (first octet & 0x02).
+-- It is set on randomized/private MACs (phones, laptops) and also on VM
+-- interfaces and some enterprise hardware — a strong identity signal, never
+-- proof. Identity resolution (commit J) must never merge two devices on
+-- such a MAC alone.
+--
+-- DEFAULT 0: universally-administered (or no claim) until a sweep observes
+-- otherwise. Rows imported without a MAC keep 0 and read back as "no MAC",
+-- so the 0 never masquerades as evidence.
+ALTER TABLE devices ADD COLUMN mac_local INTEGER NOT NULL DEFAULT 0;

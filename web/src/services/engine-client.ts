@@ -57,7 +57,13 @@ export interface EngineWatchStatus {
   last_error: string | null;
   last_scan: {
     scanned_at: string;
-    devices: Array<{ ip: string; hostname?: string | null; mac?: string | null }>;
+    devices: Array<{
+      ip: string;
+      hostname?: string | null;
+      mac?: string | null;
+      vendor?: string | null;
+      mac_local?: boolean;
+    }>;
   } | null;
 }
 

@@ -34,6 +34,14 @@ export interface DeviceRecord {
   mac?: string | null;
   /** Vendor guess from a MAC OUI table; heuristic, always labelled in UI. */
   vendor?: string | null;
+  /**
+   * True when the MAC carries the IEEE locally-administered bit — the
+   * hallmark of randomized/private MACs (also set on VMs and some enterprise
+   * gear; a strong signal, never proof). Undefined when no MAC is known:
+   * the field makes no claim either way. Identity resolution must never
+   * merge two devices on such a MAC alone.
+   */
+  macLocal?: boolean;
   /** Admin-assigned display name (overrides nothing else; purely additive). */
   name?: string | null;
   category: DeviceCategory;
@@ -50,11 +58,17 @@ export interface DeviceRecord {
   lastScanSubnet?: string | null;
 }
 
-/** Minimal per-device shape the Rust CLI reports on every discovery sweep. */
+/** Per-device shape a discovery sweep reports (Rust CLI or engine). */
 export interface ScannedDevice {
   ip: string;
   hostname?: string | null;
   mac?: string | null;
+  /**
+   * IEEE OUI registrant when the sweep's source resolved one (the engine
+   * ships the full registry; the CLI never sets this). A heuristic — the UI
+   * labels it as such. Absent means "not resolved", not "no vendor exists".
+   */
+  vendor?: string | null;
 }
 
 /** Result of merging one scan into the device store (drives live events). */
@@ -92,7 +106,13 @@ export interface DiscoverResult {
   subnet: string;
   scanned_at: string;
   device_count: number;
-  devices: Array<{ ip: string; hostname?: string | null; mac?: string | null }>;
+  devices: Array<{
+    ip: string;
+    hostname?: string | null;
+    mac?: string | null;
+    vendor?: string | null;
+    mac_local?: boolean;
+  }>;
   changes_since_previous_scan?: { added: string[]; removed: string[] } | null;
 }
 

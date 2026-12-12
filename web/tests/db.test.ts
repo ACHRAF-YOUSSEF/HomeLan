@@ -51,14 +51,15 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("migrations", () => {
-    test("a fresh database gets the full Phase 1 schema, recorded in the ledger", () => {
+    test("a fresh database gets the full schema (Phases 1–2), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(1);
+        expect(applied).toBe(2);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(1);
+        expect(ledger).toHaveLength(2);
         expect(ledger[0].version).toBe(1);
+        expect(ledger[1].version).toBe(2);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
@@ -66,6 +67,10 @@ describe("migrations", () => {
         for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings"]) {
             expect(tables.has(expected)).toBe(true);
         }
+
+        // Commit I: devices carries the MAC provenance attribute.
+        const columns = (db.query("PRAGMA table_info(devices)").all() as Array<{ name: string }>);
+        expect(columns.map((c) => c.name)).toContain("mac_local");
     });
 
     test("re-running migrations is a no-op", () => {

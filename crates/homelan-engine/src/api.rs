@@ -228,8 +228,10 @@ async fn scan(body: &[u8]) -> (u16, Value) {
     };
 
     // Same call the CLI makes; same guard against oversized blocks.
+    // OUI facts are engine-side enrichment — the shared sweep stays pure.
     match discovery::discover(&cidr, timeout).await {
         Ok(devices) => {
+            let devices = crate::enrich::enrich_oui(devices);
             let device_count = devices.len();
             (
                 200,

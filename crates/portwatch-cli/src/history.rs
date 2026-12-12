@@ -181,6 +181,8 @@ mod tests {
                 ip: Ipv4Addr::new(192, 168, 1, 7),
                 hostname: Some("printer.local".to_string()),
                 mac: None,
+                vendor: None,
+                mac_local: None,
             }],
         });
 

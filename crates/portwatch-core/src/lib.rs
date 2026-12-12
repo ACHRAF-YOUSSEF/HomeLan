@@ -7,5 +7,6 @@ pub mod discovery;
 pub mod error;
 pub mod ip;
 pub mod netinfo;
+pub mod oui;
 pub mod probing;
 pub mod time;

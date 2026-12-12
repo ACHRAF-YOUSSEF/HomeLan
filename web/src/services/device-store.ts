@@ -9,7 +9,7 @@ import type {
     ScannedDevice,
 } from "../shared/types";
 import type { DeviceRepo, ScanRepo } from "../db/repos";
-import { lookupVendor } from "./oui";
+import { isLocallyAdministered, lookupVendor } from "./oui";
 
 /** Mirrors the Rust CLI's history cap so both stores age out alike. */
 const MAX_STORED_SCANS = 100;
@@ -87,7 +87,10 @@ export class DeviceStore {
                     ip: device.ip,
                     hostname: device.hostname ?? null,
                     mac: device.mac ?? null,
-                    vendor: lookupVendor(device.mac),
+                    // Engine-resolved vendor wins; the TS table is the fallback
+                    // for observations that arrived without one.
+                    vendor: device.vendor ?? lookupVendor(device.mac),
+                    macLocal: device.mac ? isLocallyAdministered(device.mac) : undefined,
                     name: null,
                     category: "unknown",
                     trusted: false,
@@ -116,7 +119,8 @@ export class DeviceStore {
             }
             if (device.mac !== undefined && existing.mac !== device.mac) {
                 existing.mac = device.mac;
-                existing.vendor = lookupVendor(device.mac);
+                existing.vendor = device.vendor ?? lookupVendor(device.mac);
+                existing.macLocal = isLocallyAdministered(device.mac);
                 changed.push("mac");
             }
             if (!existing.reachable) {
@@ -219,6 +223,7 @@ export class DeviceStore {
                     hostname: row.name ?? null,
                     mac: row.mac ? row.mac.toUpperCase() : null,
                     vendor: lookupVendor(row.mac),
+                    macLocal: row.mac ? isLocallyAdministered(row.mac) : undefined,
                     name: null,
                     category: "unknown",
                     trusted: false,
@@ -242,12 +247,14 @@ export class DeviceStore {
 
             // Enrich known device without touching reachability evidence.
             let changed = false;
-            const observed: { hostname?: string; mac?: string; vendor?: string } = {};
+            const observed: { hostname?: string; mac?: string; vendor?: string; macLocal?: boolean } = {};
             if (!existing.mac && row.mac) {
                 existing.mac = row.mac.toUpperCase();
                 existing.vendor = lookupVendor(existing.mac);
+                existing.macLocal = isLocallyAdministered(existing.mac);
                 observed.mac = existing.mac;
                 observed.vendor = existing.vendor ?? undefined;
+                observed.macLocal = existing.macLocal;
                 changed = true;
             }
             if (!existing.hostname && row.name) {

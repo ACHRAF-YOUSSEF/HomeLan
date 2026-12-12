@@ -291,7 +291,7 @@ async fn run_cycle(this: Arc<WatchService>, mut gen_rx: watch::Receiver<u64>) {
                     state.last_error = None;
                     state.last_scan = Some(LastScan {
                         scanned_at,
-                        devices,
+                        devices: crate::enrich::enrich_oui(devices),
                     });
                 }
                 Err(err) => {

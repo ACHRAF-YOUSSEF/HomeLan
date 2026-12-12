@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod config;
+pub mod enrich;
 pub mod server;
 pub mod watch;
 

@@ -72,6 +72,8 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 1, 7),
             hostname: Some("router.lan".to_string()),
             mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
+            vendor: None,
+            mac_local: None,
         };
         assert_eq!(
             describe_device(&full),

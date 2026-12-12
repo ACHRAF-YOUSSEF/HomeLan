@@ -28,6 +28,16 @@ pub struct DeviceEntry {
     pub hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// IEEE OUI registrant for `mac` — a heuristic (see [`crate::oui`]).
+    /// Discovery never fills this; the engine adds it to its API responses,
+    /// so the CLI's `--json` contract is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// True when `mac` carries the locally-administered bit (often a
+    /// randomized MAC). Same provenance as `vendor`: engine-only, never the
+    /// CLI, so CLI output is byte-identical to before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_local: Option<bool>,
 }
 
 impl DeviceEntry {
@@ -38,6 +48,8 @@ impl DeviceEntry {
             ip,
             hostname: None,
             mac: None,
+            vendor: None,
+            mac_local: None,
         }
     }
 }
@@ -113,6 +125,8 @@ pub async fn discover(cidr: &Cidr, connect_timeout: Duration) -> Result<Vec<Devi
             ip,
             hostname: None,
             mac,
+            vendor: None,
+            mac_local: None,
         })
         .collect();
 

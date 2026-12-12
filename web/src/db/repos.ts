@@ -22,6 +22,7 @@ interface DeviceRow {
   hostname: string | null;
   mac: string | null;
   vendor: string | null;
+  mac_local: number;
   name: string | null;
   category: string;
   trusted: number;
@@ -41,6 +42,9 @@ function rowToDevice(row: DeviceRow): DeviceRecord {
     hostname: row.hostname,
     mac: row.mac,
     vendor: row.vendor,
+    // The LAA bit is a property of the MAC string itself: with a MAC present
+    // the value is always meaningful; without one the field makes no claim.
+    macLocal: row.mac ? row.mac_local === 1 : undefined,
     name: row.name,
     category: row.category as DeviceCategory,
     trusted: row.trusted === 1,
@@ -86,10 +90,10 @@ export class DeviceRepo {
   insert(record: DeviceRecord): void {
     this.db
       .query(
-        `INSERT INTO devices (id, ip, hostname, mac, vendor, name, category, trusted,
+        `INSERT INTO devices (id, ip, hostname, mac, vendor, mac_local, name, category, trusted,
            first_seen_at, last_seen_at, reachable, connection_status, internet_access,
            block_reason, open_ports, last_scan_subnet)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         crypto.randomUUID(),
@@ -97,6 +101,7 @@ export class DeviceRepo {
         record.hostname ?? null,
         record.mac ?? null,
         record.vendor ?? null,
+        record.mac ? (record.macLocal === true ? 1 : 0) : 0,
         record.name ?? null,
         record.category,
         record.trusted ? 1 : 0,
@@ -119,7 +124,7 @@ export class DeviceRepo {
   updateFromScan(record: DeviceRecord, subnet: string): void {
     this.db
       .query(
-        `UPDATE devices SET hostname = ?, mac = ?, vendor = ?,
+        `UPDATE devices SET hostname = ?, mac = ?, vendor = ?, mac_local = ?,
            first_seen_at = COALESCE(first_seen_at, ?), last_seen_at = ?, reachable = 1,
            connection_status = ?, last_scan_subnet = ?
          WHERE ip = ?`,
@@ -128,6 +133,7 @@ export class DeviceRepo {
         record.hostname ?? null,
         record.mac ?? null,
         record.vendor ?? null,
+        record.mac ? (record.macLocal === true ? 1 : 0) : 0,
         record.firstSeen || nowIso(),
         record.lastSeen,
         record.connectionStatus,
@@ -196,11 +202,26 @@ export class DeviceRepo {
    * Fills in observation fields a router listing supplied but the scan never
    * saw. COALESCE keeps this fill-only: fields the registry already knows are
    * never overwritten, mirroring the in-memory enrichment semantics.
+   *
+   * `mac_local` follows the same rule: it is only written when this call is
+   * the one filling in `mac` (the bit is a property of the MAC string, and a
+   * MAC observed by a sweep already carries its correct value).
    */
-  enrichFromRouter(ip: string, observed: { hostname?: string | null; mac?: string | null; vendor?: string | null }): boolean {
+  enrichFromRouter(
+    ip: string,
+    observed: { hostname?: string | null; mac?: string | null; vendor?: string | null; macLocal?: boolean | null },
+  ): boolean {
+    const macLocal = observed.macLocal === undefined || observed.macLocal === null ? null : observed.macLocal ? 1 : 0;
     const result = this.db
-      .query("UPDATE devices SET hostname = COALESCE(hostname, ?), mac = COALESCE(mac, ?), vendor = COALESCE(vendor, ?) WHERE ip = ?")
-      .run(observed.hostname ?? null, observed.mac ?? null, observed.vendor ?? null, ip);
+      .query(
+        `UPDATE devices SET
+           mac_local = CASE WHEN mac IS NULL AND ? IS NOT NULL THEN ? ELSE mac_local END,
+           hostname = COALESCE(hostname, ?),
+           mac = COALESCE(mac, ?),
+           vendor = COALESCE(vendor, ?)
+         WHERE ip = ?`,
+      )
+      .run(macLocal, macLocal, observed.hostname ?? null, observed.mac ?? null, observed.vendor ?? null, ip);
     return result.changes > 0;
   }
 }
