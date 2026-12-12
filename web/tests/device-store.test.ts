@@ -596,3 +596,75 @@ describe("DeviceStore unknown-device alerts (commit M)", () => {
         expect(listed[0].deviceIp).toBe("10.0.0.9"); // resolved live, never stale
     });
 });
+
+describe("DeviceStore.identityDetail (commit N)", () => {
+    const UNIVERSAL = "B8:27:EB:00:11:22:33";
+
+    test("after a scan: record + UUID + observations, history still empty", () => {
+        const { store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", hostname: "nas.local", mac: UNIVERSAL }]);
+
+        const detail = store.identityDetail("10.0.0.5");
+        expect(detail).not.toBeNull();
+        expect(detail!.device.ip).toBe("10.0.0.5");
+        expect(typeof detail!.deviceId).toBe("string");
+        expect(detail!.deviceId!.length).toBeGreaterThan(0);
+
+        const byKind = new Map(detail!.identities.map((o) => [o.kind, o]));
+        expect(byKind.get("ip")?.value).toBe("10.0.0.5");
+        expect(byKind.get("mac")?.value).toBe(UNIVERSAL);
+        expect(byKind.get("hostname")?.value).toBe("nas.local");
+        expect(detail!.identities.every((o) => o.observationSource === "scan")).toBe(true);
+        expect(detail!.events).toEqual([]); // nothing has mutated yet
+    });
+
+    test("a DHCP move keeps the UUID; ip_changed history and both-IP observations follow", () => {
+        const { store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        const before = store.identityDetail("10.0.0.5");
+
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: UNIVERSAL }]);
+        const after = store.identityDetail("10.0.0.9");
+
+        expect(after).not.toBeNull();
+        expect(store.identityDetail("10.0.0.5")).toBeNull(); // the old key is gone
+        expect(after!.deviceId).toBe(before!.deviceId); // same permanent identity
+        const moved = after!.events.find((e) => e.kind === "ip_changed");
+        expect(moved).toBeDefined();
+        expect(moved!.evidence).toMatchObject({ from: "10.0.0.5", to: "10.0.0.9" });
+        expect(after!.deviceId).toBe(moved!.deviceId); // events carry their device id
+        const ips = after!.identities.filter((o) => o.kind === "ip").map((o) => o.value);
+        expect(ips).toContain("10.0.0.5"); // where the device lived
+        expect(ips).toContain("10.0.0.9"); // where it lives now
+    });
+
+    test("a contested device surfaces its flag and ambiguity evidence", () => {
+        const { store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: "F2:AA:BB:CC:DD:EE" }]);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: "F2:AA:BB:CC:DD:EE" }]);
+
+        const detail = store.identityDetail("10.0.0.5");
+        expect(detail!.device.identityAmbiguous).toBe(true);
+        const detected = detail!.events.find((e) => e.kind === "ambiguity_detected");
+        expect(detected).toBeDefined();
+        expect(detected!.evidence.reason).toBe("locally_administered_mac_collision");
+        expect(detected!.evidence.peerIp).toBe("10.0.0.9");
+    });
+
+    test("unknown IP yields null", () => {
+        const { store } = persistedStore();
+        expect(store.identityDetail("10.0.0.99")).toBeNull();
+    });
+
+    test("in-memory store answers honestly: no UUID, no observations, no history", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+
+        const detail = store.identityDetail("10.0.0.5");
+        expect(detail).not.toBeNull();
+        expect(detail!.device.ip).toBe("10.0.0.5");
+        expect(detail!.deviceId).toBeNull();
+        expect(detail!.identities).toEqual([]);
+        expect(detail!.events).toEqual([]);
+    });
+});

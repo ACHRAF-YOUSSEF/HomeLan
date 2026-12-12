@@ -185,8 +185,9 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             const ip = segments[2];
             if (method === "GET" && !ip) return devices.handleDeviceList(scoped);
             if (ip) {
-                if (method === "GET") return devices.handleDeviceGet(ip, scoped);
-                if (method === "PATCH") return devices.handleDevicePatch(ip, request, scoped);
+                if (method === "GET" && segments[3] === "identity") return devices.handleDeviceIdentity(ip, scoped);
+                if (method === "GET" && !segments[3]) return devices.handleDeviceGet(ip, scoped);
+                if (method === "PATCH" && !segments[3]) return devices.handleDevicePatch(ip, request, scoped);
             }
             break;
         }

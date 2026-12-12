@@ -184,6 +184,25 @@ table.data tr.clickable:hover { background: var(--bg-hover); cursor: pointer; }
 .modal .modal-body { color: var(--text-dim); font-size: 13.5px; }
 .modal .modal-actions { display: flex; gap: 10px; justify-content: end; margin-top: 18px; }
 
+/* Device identity detail modal (commit N) — wider than the action modals,
+   scrollable, with section headings and the identity history list. */
+.modal-wide { width: min(760px, 94vw); max-height: 86vh; overflow-y: auto; }
+.modal h4 {
+  margin: 18px 0 6px; font-size: 11.5px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-faint);
+}
+.event-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.event-list li {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px;
+}
+.event-list details { flex-basis: 100%; }
+.event-list summary { cursor: pointer; font-size: 12px; color: var(--text-faint); }
+.event-list pre {
+  font-size: 12px; background: #101216; border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px; overflow-x: auto; margin: 6px 0 0;
+}
+
 #toasts { position: fixed; bottom: 22px; right: 22px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
 .toast {
   padding: 10px 14px; border-radius: 8px; font-size: 13px; font-weight: 500;

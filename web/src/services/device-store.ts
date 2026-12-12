@@ -2,7 +2,10 @@ import type {
     AlertRecord,
     ConnectionStatus,
     DeviceCategory,
+    DeviceEvent,
     DeviceEventKind,
+    DeviceIdentityDetail,
+    DeviceIdentityObservation,
     DeviceOverlay,
     DeviceRecord,
     InternetAccessState,
@@ -396,6 +399,26 @@ export class DeviceStore {
 
     getOverlayMap(): ReadonlyMap<string, DeviceOverlay> {
         return this.overlays;
+    }
+
+    /**
+     * Everything the dashboard knows about one device's identity (commit N):
+     * the current record, its permanent UUID, the observation log
+     * (device_identities), and the append-only mutation history
+     * (device_events). Null for unknown IPs. Without durable backing there
+     * is no UUID and no history — an honest empty answer, not an error.
+     */
+    identityDetail(ip: string): DeviceIdentityDetail | null {
+        const record = this.devices.get(ip);
+        if (!record) return null;
+        const deviceId = this.deviceIdOf(record) ?? null;
+        const identities: DeviceIdentityObservation[] = deviceId
+            ? this.persistence?.identities?.listForDevice(deviceId) ?? []
+            : [];
+        const events: DeviceEvent[] = deviceId
+            ? (this.persistence?.events?.listForDevice(deviceId) ?? []).map((entry) => ({ ...entry, deviceId }))
+            : [];
+        return { device: record, deviceId, identities, events };
     }
 
     /**

@@ -111,6 +111,33 @@ export interface DeviceEvent {
   at: string;
 }
 
+/** One row of device_identities: a single observed value of a permanent identity. */
+export interface DeviceIdentityObservation {
+  kind: IdentityKind;
+  value: string;
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  observationSource: ObservationSource;
+}
+
+/**
+ * Response of GET /api/devices/:ip/identity (commit N): everything the
+ * platform knows about one device's identity — the current record, its
+ * permanent UUID, the observation log, and the append-only mutation
+ * history. This is the device dashboard's detail surface.
+ */
+export interface DeviceIdentityDetail {
+  device: DeviceRecord;
+  /**
+   * The permanent UUID. Null only when there is no durable backing (a
+   * purely in-memory store); identities and events are then empty —
+   * an honest absence, not an error.
+   */
+  deviceId: string | null;
+  identities: DeviceIdentityObservation[];
+  events: DeviceEvent[];
+}
+
 /** Observation kinds stored in device_identities (commit J). */
 export type IdentityKind = "ip" | "mac" | "hostname";
 

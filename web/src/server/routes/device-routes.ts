@@ -24,6 +24,17 @@ export function handleDeviceGet(ip: string, ctx: AppContext): Response {
     return jsonResponse(record);
 }
 
+/**
+ * GET /api/devices/:ip/identity — the device dashboard's detail surface
+ * (commit N): the record, its permanent UUID, the observation log, and the
+ * identity mutation history. Read-only; a viewer-level read like every GET.
+ */
+export function handleDeviceIdentity(ip: string, ctx: AppContext): Response {
+    const detail = ctx.store.identityDetail(requireIpParam(ip));
+    if (!detail) throw new HttpError(404, "not_found", `no device with ip ${ip}`);
+    return jsonResponse(detail);
+}
+
 /** PATCH /api/devices/:ip — admin overlay edits (name/category/trusted). */
 export async function handleDevicePatch(ip: string, request: Request, ctx: AppContext): Promise<Response> {
     const address = requireIpParam(ip);

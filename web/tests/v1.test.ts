@@ -25,6 +25,16 @@ const port = 51_000 + Math.floor(Math.random() * 5_000);
 const base = `http://127.0.0.1:${port}`;
 const dataDir = join(tmpdir(), `pw-v1-${port}`);
 
+/**
+ * A device with identity observations + history, seeded into the DB before
+ * server start so the running server hydrates it into memory — the identity
+ * endpoint reads the registry, not SQLite directly. Used by the commit-N
+ * suite below.
+ */
+const IDENTITY_IP = "10.9.8.7";
+const IDENTITY_UUID = "a1b2c3d4-0000-4000-8000-000000000007";
+const IDENTITY_MAC = "B8:27:EB:00:11:22:33";
+
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 let logFile: string;
 const tokens: Record<string, string> = {};
@@ -63,6 +73,24 @@ beforeAll(async () => {
     users.create("admin", await Bun.password.hash(ADMIN_PASSWORD, { algorithm: "argon2id" }), "admin");
     users.create("operator", await Bun.password.hash(OPERATOR_PASSWORD, { algorithm: "argon2id" }), "operator");
     users.create("viewer", await Bun.password.hash(VIEWER_PASSWORD, { algorithm: "argon2id" }), "viewer");
+
+    // One contested device with identity observations + history (commit N).
+    db.query(
+        `INSERT INTO devices (id, ip, hostname, mac, vendor, mac_local, identity_ambiguous, name, category, trusted,
+            first_seen_at, last_seen_at, reachable, connection_status, internet_access)
+         VALUES (?, ?, 'seedhost', ?, 'Raspberry Pi', 0, 1, 'Seed NAS', 'nas', 0,
+            '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 1, 'online', 'unknown')`,
+    ).run(IDENTITY_UUID, IDENTITY_IP, IDENTITY_MAC);
+    for (const [kind, value] of [["ip", IDENTITY_IP], ["mac", IDENTITY_MAC], ["hostname", "seedhost"]] as const) {
+        db.query(
+            `INSERT INTO device_identities (device_id, kind, value, first_seen_at, last_seen_at, observation_source)
+             VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 'scan')`,
+        ).run(IDENTITY_UUID, kind, value);
+    }
+    db.query(
+        `INSERT INTO device_events (device_id, kind, evidence, at)
+         VALUES (?, 'ambiguity_detected', ?, '2026-01-02T00:00:00.000Z')`,
+    ).run(IDENTITY_UUID, JSON.stringify({ mac: IDENTITY_MAC, reason: "mac_observed_at_two_ips_in_one_sweep", peerIp: "10.9.8.8" }));
     db.close();
 
     logFile = join(tmpdir(), `pw-v1-server-${port}-${Date.now()}.log`);
@@ -248,6 +276,53 @@ describe("alerts (commit M)", () => {
         const body = await response.json() as { alerts?: unknown[]; data?: unknown };
         expect(Array.isArray(body.alerts)).toBe(true);
         expect(body.data).toBeUndefined();
+    });
+});
+
+describe("device identity detail (commit N)", () => {
+    // The device behind these tests is seeded in beforeAll, before server
+    // start, so the running server hydrates it into memory (the endpoint
+    // reads the registry, not SQLite directly).
+
+    test("GET /api/v1/devices/:ip/identity returns record + UUID + observations + history", async () => {
+        const response = await fetch(`${base}/api/v1/devices/${IDENTITY_IP}/identity`, { headers: json(tokens.viewer) });
+        expect(response.status).toBe(200); // reads are viewer-level
+        const body = await response.json() as {
+            data: {
+                device: { ip: string; identityAmbiguous: boolean };
+                deviceId: string;
+                identities: Array<{ kind: string; value: string; observationSource: string }>;
+                events: Array<{ kind: string; deviceId: string; evidence: Record<string, unknown> }>;
+            };
+        };
+        expect(body.data.device.ip).toBe(IDENTITY_IP);
+        expect(body.data.device.identityAmbiguous).toBe(true); // the seeded contest
+        expect(body.data.deviceId).toBe(IDENTITY_UUID);
+        expect(body.data.identities.map((o) => o.value)).toContain(IDENTITY_IP);
+        expect(body.data.identities.some((o) => o.kind === "mac" && o.value === IDENTITY_MAC)).toBe(true);
+        expect(body.data.identities.every((o) => o.observationSource === "scan")).toBe(true);
+        expect(body.data.events).toHaveLength(1);
+        expect(body.data.events[0].kind).toBe("ambiguity_detected");
+        expect(body.data.events[0].deviceId).toBe(IDENTITY_UUID);
+        expect(body.data.events[0].evidence.peerIp).toBe("10.9.8.8");
+    });
+
+    test("unknown device is 404 with the unchanged error envelope", async () => {
+        const response = await fetch(`${base}/api/v1/devices/10.9.8.9/identity`, { headers: json(tokens.viewer) });
+        expect(response.status).toBe(404);
+        expect(((await response.json()) as { error: { code: string } }).error.code).toBe("not_found");
+    });
+
+    test("anonymous callers get 401", async () => {
+        const response = await fetch(`${base}/api/v1/devices/${IDENTITY_IP}/identity`);
+        expect(response.status).toBe(401);
+    });
+
+    test("the legacy surface answers the same payload unwrapped", async () => {
+        const response = await fetch(`${base}/api/devices/${IDENTITY_IP}/identity`, { headers: json(tokens.admin) });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { deviceId: string };
+        expect(body.deviceId).toBe(IDENTITY_UUID);
     });
 });
 
