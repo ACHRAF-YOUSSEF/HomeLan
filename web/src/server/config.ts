@@ -18,6 +18,12 @@ export interface AppConfig {
   engineUrl: string | null;
   /** Engine bearer token (HOMELAN_ENGINE_TOKEN); null when unset. */
   engineToken: string | null;
+  /**
+   * Retention window (days) for the local DNS query-log mirror
+   * (HOMELAN_DNS_QUERY_RETENTION_DAYS). The DNS instance's own retention is
+   * never touched; this only prunes Homelan's mirror.
+   */
+  dnsQueryRetentionDays: number;
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -56,5 +62,12 @@ export function loadConfig(): AppConfig {
     protectedIps,
     engineUrl: process.env["HOMELAN_ENGINE_URL"]?.trim() || null,
     engineToken: process.env["HOMELAN_ENGINE_TOKEN"]?.trim() || null,
+    dnsQueryRetentionDays: positiveInt(process.env["HOMELAN_DNS_QUERY_RETENTION_DAYS"], 30),
   };
+}
+
+/** Parses a positive integer env override, falling back when absent/invalid. */
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
 }

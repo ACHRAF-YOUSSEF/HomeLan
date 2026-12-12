@@ -7,12 +7,13 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
 import { DnsManager } from "../services/dns-manager";
+import { DnsQueryLogIngest } from "../services/dns-query-log";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
@@ -55,8 +56,9 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
 
     const db = openAuthoritativeStore(config.dataDir);
     const alertRepo = new AlertRepo(db);
+    const deviceRepo = new DeviceRepo(db);
     const store = new DeviceStore(undefined, {
-        devices: new DeviceRepo(db),
+        devices: deviceRepo,
         scans: new ScanRepo(db),
         identities: new IdentityRepo(db),
         events: new DeviceEventRepo(db),
@@ -83,6 +85,13 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
 
     const routerManager = new RouterManager(join(config.dataDir, "router.json"), (status) => hub.broadcast("router_status", status));
     const dnsManager = new DnsManager(join(config.dataDir, "dns.json"), (status) => hub.broadcast("dns_status", status));
+    // Query-log mirror: pulls from the DNS instance on a timer into SQLite
+    // (ingestion only — never the policy store), with its own retention.
+    const dnsIngest = new DnsQueryLogIngest(
+        dnsManager,
+        { queries: new DnsQueryRepo(db), providers: new DnsProviderRepo(db), devices: deviceRepo },
+        { retentionDays: config.dnsQueryRetentionDays },
+    );
 
     // Schedule executor is injected after ControlService because the two are
     // mutually dependent; wire the callback through a mutable holder.
@@ -103,7 +112,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, control, schedules },
         bootstrapped,
     };
 }
@@ -345,6 +354,13 @@ if (ctx.engine.configured) {
 // Adopt the engine's resident watch state (it survives dashboard restarts);
 // the bridge then polls it and folds new scans into the store.
 ctx.watch.attach();
+// Start the DNS query-log mirror loop. It no-ops while no DNS instance is
+// configured (one may be configured later at runtime) and retries honestly
+// while one is unreachable.
+ctx.dnsIngest.start();
+if (ctx.dnsManager.configured) {
+    console.log(`[portwatch] DNS query-log mirror active (retention ${ctx.config.dnsQueryRetentionDays} day(s))`);
+}
 if (bootstrapped) {
     if (ctx.config.adminPasswordGenerated) {
         console.log(`[portwatch] created initial admin user; generated password (not stored): ${ctx.config.adminPassword}`);
@@ -360,6 +376,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         // Detach the bridge only: the engine's watch is resident and must
         // outlive the dashboard (the old CLI process did not).
         ctx.watch.detach();
+        ctx.dnsIngest.stop(); // the mirror loop is dashboard-local
         ctx.hub.stop(); // close live sockets with a proper 1001 first
         server.stop(true);
         process.exit(0);

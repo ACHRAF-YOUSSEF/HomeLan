@@ -779,3 +779,237 @@ export class ImportLedger {
       .run(source, detail, nowIso());
   }
 }
+
+// ---------------------------------------------------------------------------
+// DNS: provider registry + query-log mirror (commit P, migration 006)
+// ---------------------------------------------------------------------------
+
+export interface DnsProviderRow {
+  id: number;
+  kind: string;
+  base_url: string;
+  status_json: string | null;
+  last_checked_at: string | null;
+}
+
+/**
+ * Registry of DNS instances Homelan has actually talked to — one row per
+ * (kind, base_url), upserted on each successful query-log ingestion tick.
+ * `status_json` is a last-known-state cache for offline display, never a
+ * claim of current reachability.
+ */
+export class DnsProviderRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Upserts the instance just reached and returns its id. The snapshot is
+   * replaced wholesale: it is a cache of the newest observation, not a log.
+   */
+  upsert(kind: string, baseUrl: string, statusJson: string | null, checkedAt: string): number {
+    this.db
+      .query(
+        `INSERT INTO dns_providers (kind, base_url, status_json, last_checked_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(kind, base_url) DO UPDATE SET status_json = excluded.status_json, last_checked_at = excluded.last_checked_at`,
+      )
+      .run(kind, baseUrl, statusJson, checkedAt);
+    const row = this.db
+      .query("SELECT id FROM dns_providers WHERE kind = ? AND base_url = ?")
+      .get(kind, baseUrl) as { id: number } | null;
+    return row?.id ?? 0;
+  }
+
+  /** All registered instances, oldest first (registration order). */
+  list(): DnsProviderRow[] {
+    return this.db
+      .query("SELECT id, kind, base_url, status_json, last_checked_at FROM dns_providers ORDER BY id")
+      .all() as DnsProviderRow[];
+  }
+
+  findByKindAndBaseUrl(kind: string, baseUrl: string): DnsProviderRow | undefined {
+    return (
+      (this.db
+        .query("SELECT id, kind, base_url, status_json, last_checked_at FROM dns_providers WHERE kind = ? AND base_url = ?")
+        .get(kind, baseUrl) as DnsProviderRow | null) ?? undefined
+    );
+  }
+}
+
+/** One query-log row to insert (already mapped from a provider entry). */
+export interface DnsQueryInsert {
+  provider: string;
+  clientIp: string;
+  clientName: string | null;
+  clientDeviceId: string | null;
+  domain: string;
+  qtype: string;
+  qclass: string;
+  responseStatus: string;
+  reason: string;
+  blocked: boolean;
+  answers: string[];
+  cached: boolean;
+  elapsedMs: number;
+  upstream: string | null;
+  rules: Array<{ filterListId: number; text: string }>;
+  answerDnssec: string | null;
+  proto: string | null;
+  at: string;
+}
+
+/** A stored query row, mapped back for reads. */
+export interface DnsQueryRecord {
+  id: number;
+  provider: string;
+  clientIp: string;
+  clientName: string | null;
+  clientDeviceId: string | null;
+  domain: string;
+  qtype: string;
+  qclass: string;
+  responseStatus: string;
+  reason: string;
+  blocked: boolean;
+  answers: string[];
+  cached: boolean;
+  elapsedMs: number;
+  upstream: string | null;
+  rules: Array<{ filterListId: number; text: string }>;
+  answerDnssec: string | null;
+  proto: string | null;
+  at: string;
+}
+
+interface DnsQueryRow {
+  id: number;
+  provider: string;
+  client_ip: string;
+  client_name: string | null;
+  client_device_id: string | null;
+  domain: string;
+  qtype: string;
+  qclass: string;
+  response_status: string;
+  reason: string;
+  blocked: number;
+  answers_json: string | null;
+  cached: number;
+  elapsed_ms: number;
+  upstream: string | null;
+  rules_json: string | null;
+  answer_dnssec: string | null;
+  proto: string | null;
+  at: string;
+}
+
+function mapDnsQueryRow(row: DnsQueryRow): DnsQueryRecord {
+  return {
+    id: row.id,
+    provider: row.provider,
+    clientIp: row.client_ip,
+    clientName: row.client_name,
+    clientDeviceId: row.client_device_id,
+    domain: row.domain,
+    qtype: row.qtype,
+    qclass: row.qclass,
+    responseStatus: row.response_status,
+    reason: row.reason,
+    blocked: row.blocked === 1,
+    answers: row.answers_json ? (JSON.parse(row.answers_json) as string[]) : [],
+    cached: row.cached === 1,
+    elapsedMs: row.elapsed_ms,
+    upstream: row.upstream,
+    rules: row.rules_json ? (JSON.parse(row.rules_json) as Array<{ filterListId: number; text: string }>) : [],
+    answerDnssec: row.answer_dnssec,
+    proto: row.proto,
+    at: row.at,
+  };
+}
+
+const DNS_QUERY_COLUMNS =
+  "id, provider, client_ip, client_name, client_device_id, domain, qtype, qclass, response_status, reason, blocked, answers_json, cached, elapsed_ms, upstream, rules_json, answer_dnssec, proto, at";
+
+/**
+ * The query-log mirror (migration 006). Writes go through {@link insertMany}
+ * only — INSERT OR IGNORE against the (provider, client_ip, domain, qtype,
+ * at) key makes every page re-fetch a no-op, which is what lets ingestion
+ * run on a timer without bookkeeping. Reads are newest-first and capped;
+ * retention is the caller's job via {@link pruneBefore}.
+ */
+export class DnsQueryRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Bulk idempotent insert; returns how many rows were actually stored
+   * (re-fetched entries are ignored, not counted). One transaction for the
+   * whole batch: a page either lands entirely or not at all.
+   */
+  insertMany(rows: DnsQueryInsert[]): number {
+    if (rows.length === 0) return 0;
+    const insert = this.db.query(
+      `INSERT OR IGNORE INTO dns_queries
+         (provider, client_ip, client_name, client_device_id, domain, qtype, qclass,
+          response_status, reason, blocked, answers_json, cached, elapsed_ms,
+          upstream, rules_json, answer_dnssec, proto, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let inserted = 0;
+    const store = this.db.transaction((): number => {
+      for (const row of rows) {
+        inserted += insert.run(
+          row.provider,
+          row.clientIp,
+          row.clientName,
+          row.clientDeviceId,
+          row.domain,
+          row.qtype,
+          row.qclass,
+          row.responseStatus,
+          row.reason,
+          row.blocked ? 1 : 0,
+          JSON.stringify(row.answers),
+          row.cached ? 1 : 0,
+          row.elapsedMs,
+          row.upstream,
+          JSON.stringify(row.rules),
+          row.answerDnssec,
+          row.proto,
+          row.at,
+        ).changes;
+      }
+      return inserted;
+    });
+    return store();
+  }
+
+  /** Retention: deletes rows strictly older than the cutoff; returns the count. */
+  pruneBefore(cutoffIso: string): number {
+    return this.db.query("DELETE FROM dns_queries WHERE at < ?").run(cutoffIso).changes;
+  }
+
+  /** Newest first, capped, with optional filters (the DNS view's read side). */
+  list(options: { limit: number; clientIp?: string; deviceId?: string; blocked?: boolean }): DnsQueryRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (options.clientIp) {
+      clauses.push("client_ip = ?");
+      params.push(options.clientIp);
+    }
+    if (options.deviceId) {
+      clauses.push("client_device_id = ?");
+      params.push(options.deviceId);
+    }
+    if (options.blocked !== undefined) {
+      clauses.push("blocked = ?");
+      params.push(options.blocked ? 1 : 0);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(`SELECT ${DNS_QUERY_COLUMNS} FROM dns_queries ${where} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(...params, options.limit) as DnsQueryRow[];
+    return rows.map(mapDnsQueryRow);
+  }
+
+  count(): number {
+    return (this.db.query("SELECT count(*) AS n FROM dns_queries").get() as { n: number }).n;
+  }
+}

@@ -5,7 +5,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import type { DnsQueryInsert } from "../src/db/repos";
 import { importJsonState } from "../src/db/importer";
 import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
 
@@ -51,19 +52,19 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("migrations", () => {
-    test("a fresh database gets the full schema (Phases 1–2), recorded in the ledger", () => {
+    test("a fresh database gets the full schema (Phases 1–3), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(5);
+        expect(applied).toBe(6);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(5);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5]);
+        expect(ledger).toHaveLength(6);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts", "dns_providers", "dns_queries"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
@@ -129,7 +130,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 004 + 005 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(3); // 004 + 005 + 006 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -469,7 +470,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(3); // 003 + 004 + 005 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(4); // 003 + 004 + 005 + 006 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([
@@ -619,6 +620,139 @@ describe("UserRepo + SessionRepo", () => {
         sessions.create("hash-of-token-4", user.id, Date.now() - 1);
         expect(sessions.pruneExpired()).toBe(1);
         expect((db.query("SELECT count(*) AS n FROM sessions").get() as { n: number }).n).toBe(0); // everything cleaned
+    });
+});
+
+describe("DnsProviderRepo / DnsQueryRepo (commit P)", () => {
+    function queryRow(overrides: Partial<DnsQueryInsert> = {}): DnsQueryInsert {
+        return {
+            provider: "adguard",
+            clientIp: "10.0.0.5",
+            clientName: null,
+            clientDeviceId: null,
+            domain: "example.com",
+            qtype: "A",
+            qclass: "IN",
+            responseStatus: "OK",
+            reason: "Unfiltered",
+            blocked: false,
+            answers: ["93.184.216.34"],
+            cached: false,
+            elapsedMs: 12.5,
+            upstream: "https://dns.quad9.net:5053",
+            rules: [],
+            answerDnssec: "Secure",
+            proto: "udp",
+            at: "2026-12-13T10:00:00.000Z",
+            ...overrides,
+        };
+    }
+
+    test("provider upsert is idempotent per (kind, base_url) and refreshes the snapshot", () => {
+        const db = freshDb();
+        const providers = new DnsProviderRepo(db);
+
+        const first = providers.upsert("adguard", "http://10.0.0.1:3000", '{"connected":true}', "2026-12-13T10:00:00.000Z");
+        expect(first).toBeGreaterThan(0);
+        const second = providers.upsert("adguard", "http://10.0.0.1:3000", '{"connected":false}', "2026-12-13T11:00:00.000Z");
+        expect(second).toBe(first); // same instance → same row
+        expect((db.query("SELECT count(*) AS n FROM dns_providers").get() as { n: number }).n).toBe(1);
+
+        const row = providers.findByKindAndBaseUrl("adguard", "http://10.0.0.1:3000")!;
+        expect(row.status_json).toBe('{"connected":false}');
+        expect(row.last_checked_at).toBe("2026-12-13T11:00:00.000Z");
+
+        // A different base URL is a different instance, not an update.
+        const other = providers.upsert("adguard", "http://10.0.0.2:3000", null, "2026-12-13T11:00:00.000Z");
+        expect(other).not.toBe(first);
+        expect(providers.list()).toHaveLength(2);
+    });
+
+    test("insertMany round-trips every field and re-inserting is ignored, not duplicated", () => {
+        const db = freshDb();
+        const queries = new DnsQueryRepo(db);
+
+        expect(queries.insertMany([queryRow()])).toBe(1);
+        // Same batch again: the (provider, client_ip, domain, qtype, at) key
+        // makes it a no-op — this is what lets ingestion page freely.
+        expect(queries.insertMany([queryRow()])).toBe(0);
+        expect(queries.count()).toBe(1);
+
+        const [record] = queries.list({ limit: 10 });
+        expect(record.clientIp).toBe("10.0.0.5");
+        expect(record.domain).toBe("example.com");
+        expect(record.qtype).toBe("A");
+        expect(record.qclass).toBe("IN");
+        expect(record.responseStatus).toBe("OK");
+        expect(record.reason).toBe("Unfiltered");
+        expect(record.blocked).toBe(false);
+        expect(record.answers).toEqual(["93.184.216.34"]);
+        expect(record.cached).toBe(false);
+        expect(record.elapsedMs).toBe(12.5);
+        expect(record.upstream).toBe("https://dns.quad9.net:5053");
+        expect(record.rules).toEqual([]);
+        expect(record.answerDnssec).toBe("Secure");
+        expect(record.proto).toBe("udp");
+        expect(record.at).toBe("2026-12-13T10:00:00.000Z");
+
+        // A genuinely different query (different domain) is a new row.
+        expect(queries.insertMany([queryRow({ domain: "other.com" })])).toBe(1);
+        expect(queries.count()).toBe(2);
+    });
+
+    test("the device link is a real FK: orphans rejected, device deletion keeps the row", () => {
+        const db = freshDb();
+        const queries = new DnsQueryRepo(db);
+        expect(() => queries.insertMany([queryRow({ clientDeviceId: "ghost-device" })])).toThrow();
+
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const deviceId = devices.idForIp("10.0.0.5")!;
+        expect(queries.insertMany([queryRow({ clientDeviceId: deviceId })])).toBe(1);
+        expect(queries.list({ limit: 10 })[0].clientDeviceId).toBe(deviceId);
+
+        // Device gone: the analytics row stays, the link goes NULL.
+        db.query("DELETE FROM devices WHERE id = ?").run(deviceId);
+        const [row] = queries.list({ limit: 10 });
+        expect(row.clientDeviceId).toBeNull();
+        expect(row.clientIp).toBe("10.0.0.5"); // the raw observation is kept
+    });
+
+    test("pruneBefore deletes only rows strictly older than the cutoff", () => {
+        const db = freshDb();
+        const queries = new DnsQueryRepo(db);
+        queries.insertMany([
+            queryRow({ at: "2026-11-01T00:00:00.000Z", domain: "old.com" }),
+            queryRow({ at: "2026-12-01T00:00:00.000Z", domain: "mid.com" }),
+            queryRow({ at: "2026-12-13T00:00:00.000Z", domain: "new.com" }),
+        ]);
+        expect(queries.pruneBefore("2026-12-01T00:00:00.000Z")).toBe(1); // strictly older
+        expect(queries.count()).toBe(2);
+        expect(queries.list({ limit: 10 }).map((r) => r.domain)).toEqual(["new.com", "mid.com"]);
+        expect(queries.pruneBefore("2026-12-01T00:00:00.000Z")).toBe(0); // idempotent
+    });
+
+    test("list is newest-first, capped, and filterable by ip / device / blocked", () => {
+        const db = freshDb();
+        const queries = new DnsQueryRepo(db);
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        devices.insert(device("10.0.0.6"));
+        const idA = devices.idForIp("10.0.0.5")!;
+        const idB = devices.idForIp("10.0.0.6")!;
+
+        queries.insertMany([
+            queryRow({ clientIp: "10.0.0.5", clientDeviceId: idA, domain: "a.com", at: "2026-12-13T10:00:00.000Z", reason: "FilteredBlackList", blocked: true }),
+            queryRow({ clientIp: "10.0.0.6", clientDeviceId: idB, domain: "b.com", at: "2026-12-13T11:00:00.000Z" }),
+            queryRow({ clientIp: "10.0.0.5", clientDeviceId: idA, domain: "c.com", at: "2026-12-13T12:00:00.000Z", reason: "Denied", blocked: true }),
+        ]);
+
+        expect(queries.list({ limit: 10 }).map((r) => r.domain)).toEqual(["c.com", "b.com", "a.com"]);
+        expect(queries.list({ limit: 10, clientIp: "10.0.0.5" }).map((r) => r.domain)).toEqual(["c.com", "a.com"]);
+        expect(queries.list({ limit: 10, deviceId: idB }).map((r) => r.domain)).toEqual(["b.com"]);
+        expect(queries.list({ limit: 10, blocked: true }).map((r) => r.domain)).toEqual(["c.com", "a.com"]);
+        expect(queries.list({ limit: 10, blocked: false }).map((r) => r.domain)).toEqual(["b.com"]);
+        expect(queries.list({ limit: 1 }).map((r) => r.domain)).toEqual(["c.com"]);
     });
 });
 
