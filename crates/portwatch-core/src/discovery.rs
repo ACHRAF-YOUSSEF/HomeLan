@@ -2,13 +2,15 @@
 //!
 //! Method (deliberately non-root): TCP-connect probes to a handful of common
 //! ports with a bounded concurrency cap, cross-referenced with the local
-//! ARP cache so devices that never answer a probe still appear, then enriched
-//! with hostnames from `/etc/hosts` and — on Linux only — reverse DNS.
+//! ARP cache so devices that never answer a probe still appear, then
+//! enriched with hostnames from `/etc/hosts`, on-demand mDNS/SSDP/NetBIOS
+//! queries ([`crate::service_discovery`]), and — on Linux only — reverse DNS.
 
 use crate::error::Result;
 use crate::ip::Cidr;
 use crate::netinfo;
 use crate::probing;
+use crate::service_discovery;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -71,8 +73,9 @@ const DNS_CONCURRENCY: usize = 16;
 ///
 /// A device is included if it answers a TCP probe on any of [`PROBE_PORTS`]
 /// **or** appears in the local ARP cache for this block (useful for hosts
-/// that only speak UDP or are asleep to TCP). Host names are resolved from
-/// `/etc/hosts` first, then reverse DNS where available.
+/// that only speak UDP or are asleep to TCP). Hostnames come from
+/// `/etc/hosts` first, then on-demand mDNS/SSDP/NetBIOS queries (see
+/// [`crate::service_discovery`]), then reverse DNS where available.
 pub async fn discover(cidr: &Cidr, connect_timeout: Duration) -> Result<Vec<DeviceEntry>> {
     cidr.check_scan_size(&cidr.to_string())?;
 
@@ -130,16 +133,21 @@ pub async fn discover(cidr: &Cidr, connect_timeout: Duration) -> Result<Vec<Devi
         })
         .collect();
 
-    Ok(enrich_with_hostnames(devices).await)
+    // Hostname layers, in precedence order: operator-declared hosts-file
+    // names first, then on-demand service discovery (mDNS/SSDP/NetBIOS —
+    // best effort, bounded by its window), then reverse DNS for whatever is
+    // still unnamed. Each layer only fills gaps; nothing already known is
+    // rewritten or dropped.
+    let devices = apply_hosts_file(devices);
+    let devices =
+        service_discovery::enrich(cidr, devices, service_discovery::ENRICHMENT_WINDOW).await;
+    Ok(resolve_hostnames(devices).await)
 }
 
-/// Adds hostnames where they can be resolved locally. Async glue around
-/// [`netinfo::load_hosts_file`] and reverse DNS; never fails.
-async fn enrich_with_hostnames(mut devices: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
-    if devices.is_empty() {
-        return devices;
-    }
-
+/// Applies `/etc/hosts` names to devices that do not have one yet. Synchronous
+/// and total: a missing or unreadable hosts file simply contributes nothing.
+#[must_use]
+fn apply_hosts_file(mut devices: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
     let hosts_map = netinfo::load_hosts_file().unwrap_or_default();
     for device in &mut devices {
         if device.hostname.is_none() {
@@ -147,6 +155,15 @@ async fn enrich_with_hostnames(mut devices: Vec<DeviceEntry>) -> Vec<DeviceEntry
                 device.hostname = Some(name.clone());
             }
         }
+    }
+    devices
+}
+
+/// Fills remaining hostnames via reverse DNS, bounded by a per-lookup timeout
+/// and a concurrency gate; never fails and never blocks a sweep indefinitely.
+async fn resolve_hostnames(mut devices: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
+    if devices.is_empty() {
+        return devices;
     }
 
     // Collect what still needs reverse DNS as owned data so nothing borrows
@@ -157,6 +174,10 @@ async fn enrich_with_hostnames(mut devices: Vec<DeviceEntry>) -> Vec<DeviceEntry
         .filter(|(_, device)| device.hostname.is_none())
         .map(|(index, device)| (index, device.ip))
         .collect();
+
+    if pending.is_empty() {
+        return devices;
+    }
 
     // The semaphore bounds how many blocking resolver calls run at once; if a
     // lookup outlives its timeout the waiter is dropped but the blocking task

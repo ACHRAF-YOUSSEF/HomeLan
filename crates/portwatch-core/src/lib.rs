@@ -9,4 +9,5 @@ pub mod ip;
 pub mod netinfo;
 pub mod oui;
 pub mod probing;
+pub mod service_discovery;
 pub mod time;
