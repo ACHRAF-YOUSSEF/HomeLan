@@ -13,7 +13,7 @@ export interface AppState {
     audit: AuditEntry[];
     schedules: ScheduledAction[];
     history: HistoryScan[];
-    sseConnected: boolean;
+    liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
 }
@@ -22,25 +22,22 @@ type Listener = (event?: { type: string }) => void;
 
 const TOKEN_KEY = "portwatch.token";
 
-/** SSE frames carry a `{type, payload}` envelope; handlers need the payload. */
-function ssePayload<T>(raw: MessageEvent): T {
-    return (JSON.parse(String(raw.data)) as { payload: T }).payload;
-}
-
 class Store {
     readonly state: AppState = {
         token: localStorage.getItem(TOKEN_KEY),
         devices: [], groups: [], info: null, watch: null, router: null, audit: [], schedules: [], history: [],
-        sseConnected: false,
+        liveConnected: false,
         lastScanReport: null,
     };
 
     private listeners = new Set<Listener>();
-    private events: EventSource | null = null;
+    private ws: WebSocket | null = null;
+    private wsTimer: ReturnType<typeof setTimeout> | null = null;
+    private wsAttempt = 0;
     private renderTimer: ReturnType<typeof setTimeout> | null = null;
     private bootstrapped = false;
-    /** True once the live stream dropped; triggers a state pull on the next open. */
-    private sseWasDown = false;
+    /** True once the live socket dropped; triggers a state pull on the next open. */
+    private wsWasDown = false;
 
     // ------------------------------------------------------------------ plumbing
 
@@ -106,8 +103,12 @@ class Store {
     clearSession(): void {
         this.state.token = null;
         localStorage.removeItem(TOKEN_KEY);
-        this.events?.close();
-        this.events = null;
+        if (this.wsTimer) {
+            clearTimeout(this.wsTimer);
+            this.wsTimer = null;
+        }
+        this.ws?.close(); // onclose sees this.ws === null and stays put
+        this.ws = null;
     }
 
     async logout(): Promise<void> {
@@ -119,7 +120,7 @@ class Store {
     /** Full initial load + live event stream; safe to call repeatedly. */
     async bootstrap(): Promise<void> {
         if (!this.state.token) return;
-        this.connectSse();
+        this.connectWs();
 
         const [devices, info, watch, router, audit, schedules, history] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
@@ -150,46 +151,79 @@ class Store {
 
     // ------------------------------------------------------------------ live events
 
-    private connectSse(): void {
-        if (this.events || !this.state.token) return;
-        this.events = new EventSource(`/api/events?token=${encodeURIComponent(this.state.token)}`);
+    private connectWs(): void {
+        if (this.ws || this.wsTimer || !this.state.token) return;
+        const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${scheme}//${location.host}/api/v1/ws?token=${encodeURIComponent(this.state.token)}`);
+        this.ws = ws;
 
-        this.events.onopen = () => {
-            const reconnected = this.sseWasDown;
-            this.sseWasDown = false;
-            this.state.sseConnected = true;
+        ws.onopen = () => {
+            const reconnected = this.wsWasDown;
+            this.wsWasDown = false;
+            this.wsAttempt = 0;
+            this.state.liveConnected = true;
             this.notify();
-            // Broadcasts sent while the stream was down are lost forever —
+            // Broadcasts sent while the socket was down are lost forever —
             // pull a fresh snapshot so the dashboard never stays stale.
             if (reconnected) void this.resyncLiveState();
         };
-        this.events.onerror = () => { this.sseWasDown = true; this.state.sseConnected = false; this.notify(); };
+        ws.onmessage = (event) => this.handleFrame(event);
+        ws.onclose = () => {
+            if (this.ws !== ws) return; // superseded or signed out — stay down
+            this.ws = null;
+            this.wsWasDown = true;
+            this.state.liveConnected = false;
+            this.notify();
+            this.scheduleWsReconnect();
+        };
+        // onerror is always followed by onclose; reconnection lives there.
+    }
 
-        this.events.addEventListener("scan", (raw) => {
-            this.applyScanReport(ssePayload<ScanMergeReport>(raw as MessageEvent));
-        });
-        this.events.addEventListener("watch_state", (raw) => {
-            this.state.watch = ssePayload<WatchStatus>(raw as MessageEvent);
-            this.notify({ type: "watch_state" });
-        });
-        this.events.addEventListener("router_status", (raw) => {
-            this.state.router = ssePayload<RouterStatus>(raw as MessageEvent);
-            this.notify({ type: "router_status" });
-        });
-        this.events.addEventListener("audit", (raw) => {
-            const entry = ssePayload<AuditEntry>(raw as MessageEvent);
-            this.state.audit = [entry, ...this.state.audit].slice(0, 200);
-            this.notify({ type: "audit" });
-        });
-        this.events.addEventListener("control", (raw) => {
-            const payload = ssePayload<{ ip: string; action: string; ok: boolean }>(raw as MessageEvent);
-            if (!payload.ok) toast(`Control failed for ${payload.ip}`, "error");
-            // Device rows carry the new internetAccess value after a scan refresh;
-            // pull one fresh device list so badges never lag behind control ops.
-            void this.refreshDevices();
-            this.notify({ type: "control" });
-        });
-        this.events.addEventListener("inventory_changed", () => { void this.refreshDevices(); });
+    /** WebSocket has no auto-reconnect (unlike EventSource): back off and retry. */
+    private scheduleWsReconnect(): void {
+        if (!this.state.token || this.wsTimer) return;
+        const delayMs = Math.min(1_000 * 2 ** this.wsAttempt, 15_000);
+        this.wsAttempt += 1;
+        this.wsTimer = setTimeout(() => {
+            this.wsTimer = null;
+            this.connectWs();
+        }, delayMs);
+    }
+
+    /** Server frames are `{ type, payload }` — the same shape the SSE stream used. */
+    private handleFrame(event: MessageEvent): void {
+        const frame = JSON.parse(String(event.data)) as { type: string; payload?: unknown };
+        switch (frame.type) {
+            case "scan":
+                this.applyScanReport(frame.payload as ScanMergeReport);
+                break;
+            case "watch_state":
+                this.state.watch = frame.payload as WatchStatus;
+                this.notify({ type: "watch_state" });
+                break;
+            case "router_status":
+                this.state.router = frame.payload as RouterStatus;
+                this.notify({ type: "router_status" });
+                break;
+            case "audit": {
+                const entry = frame.payload as AuditEntry;
+                this.state.audit = [entry, ...this.state.audit].slice(0, 200);
+                this.notify({ type: "audit" });
+                break;
+            }
+            case "control": {
+                const payload = frame.payload as { ip: string; action: string; ok: boolean };
+                if (!payload.ok) toast(`Control failed for ${payload.ip}`, "error");
+                // Device rows carry the new internetAccess value after a scan refresh;
+                // pull one fresh device list so badges never lag behind control ops.
+                void this.refreshDevices();
+                this.notify({ type: "control" });
+                break;
+            }
+            case "inventory_changed":
+                void this.refreshDevices();
+                break;
+        }
     }
 
     private applyScanReport(report: ScanMergeReport): void {

@@ -43,7 +43,7 @@ function renderApp(root: HTMLElement): void {
                 <header class="topbar">
                     <button class="btn btn-ghost menu-btn" data-act="menu" aria-label="Toggle navigation">${iconSvg(Waypoints, "", 18)}</button>
                     <h2>${module.title}</h2>
-                    <span class="live-dot ${state.sseConnected ? "on" : ""}" title="${state.sseConnected ? "Live updates connected" : "Offline"}"></span>
+                    <span class="live-dot ${state.liveConnected ? "on" : ""}" title="${state.liveConnected ? "Live updates connected" : "Offline"}"></span>
                     <button class="btn btn-sm btn-ghost" data-act="logout">Sign out</button>
                 </header>
                 <section class="view">${module.render(state)}</section>

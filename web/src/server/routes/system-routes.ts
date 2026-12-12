@@ -57,11 +57,6 @@ export async function handleHealth(ctx: AppContext): Promise<Response> {
     });
 }
 
-/** GET /api/events — SSE stream; the caller's session was resolved in main.ts. */
-export function handleEvents(ctx: AppContext): Response {
-    return ctx.hub.subscribe();
-}
-
 /** GET /api/audit?limit=N — newest entries first (auth required). */
 export function handleAudit(request: Request, ctx: AppContext): Response {
     const limit = Math.min(Math.max(Number(new URL(request.url).searchParams.get("limit") ?? 200) || 200, 1), 2000);

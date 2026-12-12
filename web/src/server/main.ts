@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
+import type { WsConnectionData } from "./ws-hub";
 import { extname, join, resolve } from "node:path";
 import { loadConfig } from "./config";
 import { AuthService } from "./auth";
-import { EventHub } from "./sse";
+import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
@@ -54,7 +55,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
     const engine = new EngineClient({ url: config.engineUrl, token: config.engineToken });
-    const hub = new EventHub();
+    const hub = new WsHub();
     const audit = new AuditRepo(db);
 
     // Auth is database-backed: argon2id user hashes, persistent hashed
@@ -131,14 +132,6 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
     // --- public endpoints -------------------------------------------------
     if (method === "POST" && segments[1] === "login") return system.handleLogin(request, ctx);
     if (method === "GET" && segments[1] === "health") return system.handleHealth(ctx);
-    if (method === "GET" && segments[1] === "events") {
-        // EventSource cannot set headers; the token arrives in the query string.
-        const session = ctx.auth.validate(url.searchParams.get("token"));
-        if (!session) {
-            throw new HttpError(401, "unauthorized", "missing or invalid token");
-        }
-        return system.handleEvents({ ...ctx, session });
-    }
     if (method === "GET" && segments[1] === "auth" && segments[2] === "check") {
         // Validity probe: must answer `{authenticated:false}` for revoked/expired
         // tokens instead of 401ing, so clients can distinguish session state.
@@ -264,8 +257,18 @@ const { ctx, bootstrapped } = await buildContext();
 
 export const server = Bun.serve({
     port: ctx.config.port,
-    fetch(request) {
+    fetch(request, server) {
         const url = new URL(request.url);
+        if (url.pathname === "/api/v1/ws") {
+            // Live-update socket. Browsers cannot set headers on a WebSocket
+            // handshake, so the session token arrives in the query string —
+            // the same contract the old /api/events SSE stream had.
+            const session = ctx.auth.validate(url.searchParams.get("token"));
+            if (!session) return new Response("unauthorized", { status: 401 });
+            const upgraded = server.upgrade(request, { data: { username: session.username } });
+            if (!upgraded) return new Response("upgrade failed", { status: 500 });
+            return; // Bun completes the 101 Switching Protocols
+        }
         if (url.pathname.startsWith("/api/v1/")) {
             // Versioned surface: zod body schemas + { data } envelope, on
             // top of the routing/auth/RBAC below.
@@ -278,6 +281,20 @@ export const server = Bun.serve({
             console.error("[static]", error);
             return new Response("internal error", { status: 500 });
         });
+    },
+    websocket: {
+        // Type-only marker declaring the shape of ws.data (Bun's TS
+        // limitation #26242); real per-connection data comes from upgrade().
+        data: {} as WsConnectionData,
+        open(ws) {
+            ctx.hub.add(ws);
+        },
+        message() {
+            // Push-only surface: dashboard clients never send app messages.
+        },
+        close(ws) {
+            ctx.hub.remove(ws);
+        },
     },
 });
 
@@ -307,6 +324,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         // Detach the bridge only: the engine's watch is resident and must
         // outlive the dashboard (the old CLI process did not).
         ctx.watch.detach();
+        ctx.hub.stop(); // close live sockets with a proper 1001 first
         server.stop(true);
         process.exit(0);
     });

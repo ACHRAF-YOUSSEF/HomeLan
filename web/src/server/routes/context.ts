@@ -8,7 +8,7 @@ import type { EngineClient } from "../../services/engine-client";
 import type { ScheduleStore } from "../../services/scheduler";
 import type { WatchManager } from "../../services/watch-manager";
 import type { AuthSession, AuthService } from "../auth";
-import type { EventHub } from "../sse";
+import type { WsHub } from "../ws-hub";
 import type { UserRole } from "../../shared/types";
 import type { GroupRepo, ScanRepo } from "../../db/repos";
 
@@ -22,7 +22,7 @@ export interface AppContext {
     /** Scan history, persisted in SQLite. */
     scans: ScanRepo;
     audit: AuditSink;
-    hub: EventHub;
+    hub: WsHub;
     auth: AuthService;
     /** The authenticated caller for this request; null on public routes. */
     session: AuthSession | null;

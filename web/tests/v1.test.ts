@@ -216,3 +216,51 @@ describe("legacy surface keeps working", () => {
         expect(body.data).toBeUndefined();
     });
 });
+
+describe("live updates over WebSocket (/api/v1/ws)", () => {
+    const wsBase = base.replace("http", "ws");
+
+    function openSocket(token: string): Promise<WebSocket> {
+        return new Promise((resolve, reject) => {
+            const ws = new WebSocket(`${wsBase}/api/v1/ws?token=${encodeURIComponent(token)}`);
+            const timer = setTimeout(() => { ws.close(); reject(new Error("ws open timed out")); }, 5_000);
+            ws.onopen = () => { clearTimeout(timer); resolve(ws); };
+            ws.onclose = () => { clearTimeout(timer); reject(new Error("ws closed before open")); };
+        });
+    }
+
+    test("an authenticated socket receives server broadcasts", async () => {
+        const ws = await openSocket(tokens.admin);
+        const frames: Array<{ type: string; payload?: unknown }> = [];
+        ws.onmessage = (event) => frames.push(JSON.parse(String(event.data)) as { type: string; payload?: unknown });
+
+        // Group creation is audited and broadcast over the hub — any write works.
+        const created = await fetch(`${base}/api/v1/groups`, {
+            method: "POST",
+            headers: json(tokens.admin),
+            body: JSON.stringify({ name: "WS Probe" }),
+        });
+        expect(created.status).toBe(201);
+
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && !frames.some((f) => f.type === "audit")) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const audit = frames.find((f) => f.type === "audit");
+        expect(audit).toBeDefined();
+        expect((audit?.payload as { action?: string }).action).toBe("group_create");
+        ws.close();
+    });
+
+    test("a socket without a valid token never opens", async () => {
+        let opened = false;
+        const ws = new WebSocket(`${wsBase}/api/v1/ws?token=not-a-real-token`);
+        ws.onopen = () => { opened = true; };
+        await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 2_000);
+            ws.onclose = () => { clearTimeout(timer); resolve(null); };
+        });
+        ws.close();
+        expect(opened).toBe(false);
+    });
+});
