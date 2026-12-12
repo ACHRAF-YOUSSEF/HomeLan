@@ -2,8 +2,11 @@ import { Lock, ShieldCheck, Trash2, Unlock, Users } from "lucide";
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
 import { esc, formModal, iconSvg, toast } from "../ui";
+import { DEVICE_CATEGORIES } from "../../shared/types";
 
-const CATEGORIES = ["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"];
+// Single source of truth lives in shared/types (mirrors the SQLite CHECK
+// from migration 004).
+const CATEGORIES: readonly string[] = DEVICE_CATEGORIES;
 
 const module: ViewModule = {
     id: "management",

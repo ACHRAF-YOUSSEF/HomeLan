@@ -2,6 +2,7 @@ import { Ban, Laptop, Lock, PencilLine, Plus, Trash2, Unlock, Users } from "luci
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
 import type { DeviceRecord } from "../../shared/types";
+import { DEVICE_CATEGORIES } from "../../shared/types";
 import { confirmModal, esc, formModal, iconSvg, timeAgo, toast } from "../ui";
 
 let filter = "";
@@ -146,7 +147,7 @@ async function handleEdit(ip: string): Promise<void> {
         confirmLabel: "Save",
         fields: [
             { name: "name", label: "Display name (empty clears)", value: device.name ?? "", placeholder: device.hostname ?? "" },
-            { name: "category", label: "Category", type: "text", options: ["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"].map((v) => ({ value: v, label: v })), value: device.category },
+            { name: "category", label: "Category", type: "text", options: DEVICE_CATEGORIES.map((v) => ({ value: v, label: v })), value: device.category },
             { name: "trusted", label: "Trusted device", type: "checkbox", value: device.trusted },
         ],
     });

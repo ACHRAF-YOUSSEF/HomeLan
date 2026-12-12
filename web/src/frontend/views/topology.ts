@@ -92,6 +92,22 @@ function label(d: DeviceRecord): string {
     return text.length > 13 ? `${text.slice(0, 12)}…` : text;
 }
 
+/**
+ * Labels open ports with well-known service names when a seed matches
+ * (commit L). The label is a hint for the operator, never proof of what
+ * runs on the port; unmatched ports stay bare numbers.
+ */
+function openPortsLabel(ports: number[] | null | undefined): string {
+    if (!ports || ports.length === 0) return "not scanned";
+    const seeds = new Map(
+        store.state.services.filter((s) => s.protocol === "tcp").map((s) => [s.port, s.name] as const),
+    );
+    return ports.map((port) => {
+        const name = seeds.get(port);
+        return name ? `${port} (${name})` : String(port);
+    }).join(", ");
+}
+
 function detailPanel(state: Parameters<typeof module.render>[0], ip: string | null): string {
     if (!ip) return `<p class="dim">Select a node to inspect it. Reachable devices are linked with solid lines; missing-from-last-sweep devices appear dashed (offline ≠ deleted).</p>`;
     const d = state.devices.find((x) => x.ip === ip);
@@ -106,7 +122,7 @@ function detailPanel(state: Parameters<typeof module.render>[0], ip: string | nu
         ["Trusted", d.trusted ? "yes" : "no"],
         ["Connection", d.reachable ? "online (last sweep)" : `offline (since ${timeAgo(d.lastSeen)})`],
         ["Internet access", d.internetAccess + (d.blockReason ? ` — ${d.blockReason}` : "")],
-        ["Open ports", d.openPorts && d.openPorts.length > 0 ? d.openPorts.join(", ") : "not scanned"],
+        ["Open ports", openPortsLabel(d.openPorts)],
     ];
 
     return `<table class="data" style="font-size:12.5px"><tbody>

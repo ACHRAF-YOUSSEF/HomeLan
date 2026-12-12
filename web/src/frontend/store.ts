@@ -1,5 +1,5 @@
 import type {
-    AuditEntry, DeviceGroup, DeviceRecord, HistoryScan, NetworkInfo, RouterStatus, ScanMergeReport, ScheduledAction, WatchStatus,
+    AuditEntry, DeviceGroup, DeviceRecord, HistoryScan, NetworkInfo, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -13,6 +13,8 @@ export interface AppState {
     audit: AuditEntry[];
     schedules: ScheduledAction[];
     history: HistoryScan[];
+    /** Well-known port → service-name seeds (labels only; commit L). */
+    services: ServiceSeed[];
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -26,6 +28,7 @@ class Store {
     readonly state: AppState = {
         token: localStorage.getItem(TOKEN_KEY),
         devices: [], groups: [], info: null, watch: null, router: null, audit: [], schedules: [], history: [],
+        services: [],
         liveConnected: false,
         lastScanReport: null,
     };
@@ -122,7 +125,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -130,6 +133,7 @@ class Store {
             this.request<{ entries: AuditEntry[] }>("/api/v1/audit?limit=100"),
             this.request<{ schedules: ScheduledAction[] }>("/api/v1/schedules"),
             this.request<{ scans: HistoryScan[] }>("/api/v1/history?limit=30"),
+            this.request<{ services: ServiceSeed[] }>("/api/v1/services"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -144,6 +148,7 @@ class Store {
         assign(audit, (v) => { this.state.audit = v.entries; });
         assign(schedules, (v) => { this.state.schedules = v.schedules; });
         assign(history, (v) => { this.state.history = v.scans ?? []; });
+        assign(services, (v) => { this.state.services = v.services ?? []; });
 
         this.bootstrapped = true;
         this.notify();

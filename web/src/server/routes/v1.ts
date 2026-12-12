@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEVICE_CATEGORIES } from "../../shared/types";
 import type { AppContext } from "./context";
 import { badRequest } from "./http";
 
@@ -59,7 +60,7 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
     "PATCH /devices/:ip": z
         .object({
             name: z.string().nullable().optional(),
-            category: z.enum(["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"]).optional(),
+            category: z.enum(DEVICE_CATEGORIES).optional(),
             trusted: z.boolean().optional(),
         })
         .strict(),

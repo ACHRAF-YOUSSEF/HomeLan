@@ -1,13 +1,20 @@
-import type { DeviceCategory } from "../../shared/types";
+import { DEVICE_CATEGORIES, type DeviceCategory } from "../../shared/types";
 import type { AppContext } from "./context";
 import { actorOf } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody, requireIpParam } from "./http";
 
-const CATEGORIES: ReadonlySet<string> = new Set(["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"]);
+// Single source of truth lives in shared/types (mirrors the SQLite CHECK
+// from migration 004); this set is just a fast lookup for validation.
+const CATEGORIES: ReadonlySet<string> = new Set(DEVICE_CATEGORIES);
 
 /** GET /api/devices — full registry (admin metadata included). */
 export function handleDeviceList(ctx: AppContext): Response {
     return jsonResponse({ devices: ctx.store.list(), groups: ctx.groups.listGroups() });
+}
+
+/** GET /api/services — well-known port → service-name seeds (labels only). */
+export function handleServiceSeeds(ctx: AppContext): Response {
+    return jsonResponse({ services: ctx.services.list() });
 }
 
 /** GET /api/devices/:ip — single device by IPv4 address. */

@@ -117,6 +117,49 @@ describe("v1 success envelope", () => {
     });
 });
 
+describe("service seeds (commit L)", () => {
+    test("GET /api/v1/services returns the seeded labels under data", async () => {
+        const response = await fetch(`${base}/api/v1/services`, { headers: json(tokens.viewer) });
+        expect(response.status).toBe(200); // reads are viewer-level
+        const body = await response.json() as { data: { services: Array<{ port: number; protocol: string; name: string }> } };
+        expect(Array.isArray(body.data.services)).toBe(true);
+        const find = (port: number, protocol: string) => body.data.services.find((s) => s.port === port && s.protocol === protocol);
+        expect(find(22, "tcp")?.name).toBe("ssh");
+        expect(find(443, "tcp")?.name).toBe("https");
+        expect(find(5353, "udp")?.name).toBe("mdns");
+    });
+
+    test("anonymous callers get 401", async () => {
+        const response = await fetch(`${base}/api/v1/services`);
+        expect(response.status).toBe(401);
+    });
+
+    test("the legacy /api/services surface answers unwrapped", async () => {
+        const response = await fetch(`${base}/api/services`, { headers: json(tokens.admin) });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { services: unknown[] };
+        expect(Array.isArray(body.services)).toBe(true);
+    });
+
+    test("v1 accepts the widened category vocabulary and still rejects nonsense", async () => {
+        // No device exists at 10.0.0.1 in this suite: a 404 proves zod let
+        // the category through; a 400 would mean the enum still rejects it.
+        const accepted = await fetch(`${base}/api/v1/devices/10.0.0.1`, {
+            method: "PATCH",
+            headers: json(tokens.operator),
+            body: JSON.stringify({ category: "nas" }),
+        });
+        expect(accepted.status).toBe(404);
+
+        const rejected = await fetch(`${base}/api/v1/devices/10.0.0.1`, {
+            method: "PATCH",
+            headers: json(tokens.operator),
+            body: JSON.stringify({ category: "drone" }),
+        });
+        expect(rejected.status).toBe(400);
+    });
+});
+
 describe("v1 error shape is unchanged", () => {
     test("anonymous callers get 401 { error: { code, message } }", async () => {
         const response = await fetch(`${base}/api/v1/devices`);

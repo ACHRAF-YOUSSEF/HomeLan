@@ -14,6 +14,7 @@ import type {
   ObservationSource,
   ScanSource,
   ScannedDevice,
+  ServiceSeed,
 } from "../shared/types";
 import { nowIso } from "./index";
 
@@ -406,6 +407,28 @@ export class GroupRepo {
     return this.db
       .query("DELETE FROM device_group_members WHERE group_id = ? AND device_id = (SELECT id FROM devices WHERE ip = ?)")
       .run(groupId, ip).changes > 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Service seeds (commit L): well-known port → service-name pairs used to
+// label open ports in the UI. Read-only reference data, seeded by migration
+// 004 — labels only, never proof of what runs on a port.
+// ---------------------------------------------------------------------------
+
+export class ServiceSeedRepo {
+  constructor(private readonly db: Database) {}
+
+  list(): ServiceSeed[] {
+    const rows = this.db
+      .query("SELECT port, protocol, name, description FROM service_seeds ORDER BY port, protocol")
+      .all() as Array<{ port: number; protocol: string; name: string; description: string }>;
+    return rows.map((row) => ({
+      port: row.port,
+      protocol: row.protocol as ServiceSeed["protocol"],
+      name: row.name,
+      description: row.description,
+    }));
   }
 }
 

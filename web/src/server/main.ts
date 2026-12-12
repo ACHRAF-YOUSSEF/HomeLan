@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -59,6 +59,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
+    const services = new ServiceSeedRepo(db);
     const engine = new EngineClient({ url: config.engineUrl, token: config.engineToken });
     const hub = new WsHub();
     const audit = new AuditRepo(db);
@@ -96,7 +97,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, audit, hub, auth, session: null, watch, routerManager, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, audit, hub, auth, session: null, watch, routerManager, control, schedules },
         bootstrapped,
     };
 }
@@ -222,6 +223,9 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "DELETE" && id) return control.handleScheduleCancel(id, scoped);
             break;
         }
+        case "services":
+            if (method === "GET") return devices.handleServiceSeeds(scoped);
+            break;
         case "audit":
             if (method === "GET") return system.handleAudit(request, scoped);
             break;

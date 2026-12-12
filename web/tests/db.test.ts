@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
 import { importJsonState } from "../src/db/importer";
 import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
 
@@ -54,16 +54,16 @@ describe("migrations", () => {
     test("a fresh database gets the full schema (Phases 1–2), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(3);
+        expect(applied).toBe(4);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(3);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3]);
+        expect(ledger).toHaveLength(4);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
@@ -97,13 +97,95 @@ describe("migrations", () => {
 
     test("migrations apply in version order across multiple files", () => {
         const dir = tempDir("pw-mig-multi-");
-        writeFileSync(join(dir, "001_a.sql"), "CREATE TABLE a (x INTEGER);");
+        // `a.x` is the PK so b's REFERENCES is a real, resolvable key — an
+        // FK to a non-key column is a schema defect foreign_key_check flags.
+        writeFileSync(join(dir, "001_a.sql"), "CREATE TABLE a (x INTEGER PRIMARY KEY);");
         writeFileSync(join(dir, "002_b.sql"), "CREATE TABLE b (x INTEGER REFERENCES a(x));");
         const db = openDatabase(":memory:");
         expect(runMigrations(db, dir)).toBe(2);
         expect((db.query("SELECT count(*) AS n FROM schema_migrations").get() as { n: number }).n).toBe(2);
         // Foreign keys are on, so a childless insert into b must fail.
         expect(() => db.query("INSERT INTO b (x) VALUES (1)").run()).toThrow();
+    });
+});
+
+describe("Categories & service seeds (commit L)", () => {
+    test("004 rebuilds devices without losing rows or child data", () => {
+        // Bring the schema to 003 only, seed a device with every kind of
+        // child row, then let 004 run its DROP/RENAME rebuild. With FK
+        // enforcement left on, that drop would cascade and silently destroy
+        // the identity/event/group data — this test is the regression proof.
+        const dir = tempDir("pw-mig-004-");
+        const all = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
+        for (const file of all.slice(0, 3)) copyFileSync(join(MIGRATIONS_DIR, file), join(dir, file));
+        const db = openDatabase(":memory:");
+        expect(runMigrations(db, dir)).toBe(3);
+        db.query(
+            "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access, open_ports) VALUES ('dev-1', '10.0.0.5', 'host-a', 'B8:27:EB:00:11:22:33', 'computer', 1, 1, 'online', 'unknown', '[22,443]')",
+        ).run();
+        db.query("INSERT INTO device_identities (device_id, kind, value, observation_source) VALUES ('dev-1', 'ip', '10.0.0.5', 'scan')").run();
+        db.query("INSERT INTO device_identities (device_id, kind, value, observation_source) VALUES ('dev-1', 'mac', 'B8:27:EB:00:11:22:33', 'scan')").run();
+        db.query("INSERT INTO device_events (device_id, kind, evidence, at) VALUES ('dev-1', 'ip_changed', '{\"from\":\"10.0.0.4\"}', '2026-01-02T00:00:00.000Z')").run();
+        db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
+        db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
+
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // only 004 remains
+
+        // The device row survived field-for-field...
+        const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
+        expect(row).not.toBeNull();
+        expect(row?.id).toBe("dev-1");
+        expect(row?.hostname).toBe("host-a");
+        expect(row?.mac_local).toBe(0);
+        expect(row?.trusted).toBe(1);
+        expect(row?.open_ports).toBe("[22,443]");
+        // ...and so did every child row of the dropped parent table.
+        expect((db.query("SELECT count(*) AS n FROM device_identities").get() as { n: number }).n).toBe(2);
+        expect((db.query("SELECT count(*) AS n FROM device_events").get() as { n: number }).n).toBe(1);
+        expect((db.query("SELECT count(*) AS n FROM device_group_members").get() as { n: number }).n).toBe(1);
+
+        // FK enforcement is intact after the rebuild: orphans are rejected.
+        expect(() =>
+            db.query("INSERT INTO device_identities (device_id, kind, value, observation_source) VALUES ('ghost', 'ip', '10.9.9.9', 'scan')").run(),
+        ).toThrow();
+    });
+
+    test("the category CHECK accepts the Phase 2 vocabulary and rejects anything else", () => {
+        const db = freshDb();
+        let n = 0;
+        for (const category of ["network", "server", "nas", "camera", "media", "game_console"]) {
+            n++;
+            expect(() =>
+                db.query("INSERT INTO devices (id, ip, category) VALUES (?, ?, ?)").run(crypto.randomUUID(), `10.0.0.${n}`, category),
+            ).not.toThrow();
+        }
+        // The original six keep working too.
+        expect(() =>
+            db.query("INSERT INTO devices (id, ip, category) VALUES (?, ?, ?)").run(crypto.randomUUID(), "10.0.0.99", "router"),
+        ).not.toThrow();
+        // Anything outside the shared list is a schema error, not data.
+        expect(() =>
+            db.query("INSERT INTO devices (id, ip, category) VALUES (?, ?, ?)").run(crypto.randomUUID(), "10.0.0.100", "drone"),
+        ).toThrow();
+    });
+
+    test("service_seeds ships well-known labels (hints only, never auto-categorizing)", () => {
+        const db = freshDb();
+        const seeds = new ServiceSeedRepo(db).list();
+        expect(seeds.length).toBeGreaterThan(0);
+        const find = (port: number, protocol: string) => seeds.find((s) => s.port === port && s.protocol === protocol);
+        // The engine's probe ports are covered, plus discovery-adjacent seeds.
+        expect(find(22, "tcp")?.name).toBe("ssh");
+        expect(find(80, "tcp")?.name).toBe("http");
+        expect(find(443, "tcp")?.name).toBe("https");
+        expect(find(1900, "udp")?.name).toBe("ssdp");
+        expect(find(5353, "udp")?.name).toBe("mdns");
+        // (port, protocol) is the primary key: duplicates are rejected.
+        expect(() => db.query("INSERT INTO service_seeds (port, protocol, name) VALUES (22, 'tcp', 'dupe')").run()).toThrow();
+        // The protocol CHECK holds.
+        expect(() => db.query("INSERT INTO service_seeds (port, protocol, name) VALUES (1, 'icmp', 'x')").run()).toThrow();
+        // Seeds touch no device data: the registry is untouched by seeding.
+        expect((db.query("SELECT count(*) AS n FROM devices").get() as { n: number }).n).toBe(0);
     });
 });
 
@@ -284,7 +366,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // only 003 remains
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 003 + 004 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([

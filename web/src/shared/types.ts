@@ -8,14 +8,30 @@
 // Devices
 // ---------------------------------------------------------------------------
 
-export type DeviceCategory =
-  | "computer"
-  | "smartphone"
-  | "tablet"
-  | "printer"
-  | "iot"
-  | "router"
-  | "unknown";
+/**
+ * Device categories an operator can assign. `unknown` is the honest default
+ * for anything the registry has not observed enough to classify. This list
+ * is the single source of truth: the SQLite CHECK constraint (migration
+ * 004), the API validation (zod), the importer, and the UI pickers all
+ * derive from it — widening it means updating the CHECK in the same commit.
+ */
+export const DEVICE_CATEGORIES = [
+  "computer",
+  "smartphone",
+  "tablet",
+  "printer",
+  "iot",
+  "router",
+  "network",
+  "server",
+  "nas",
+  "camera",
+  "media",
+  "game_console",
+  "unknown",
+] as const;
+
+export type DeviceCategory = (typeof DEVICE_CATEGORIES)[number];
 
 /**
  * Internet-access state as reported by the router integration. `unknown`
@@ -200,6 +216,19 @@ export interface DeviceOverlay {
   name?: string;
   category?: DeviceCategory;
   trusted?: boolean;
+}
+
+/**
+ * A well-known port → service-name seed (migration 004), used to label open
+ * ports in the UI. Labels only: a matching port is a hint for the operator,
+ * never proof of what actually runs there, and seeds never categorize a
+ * device by themselves.
+ */
+export interface ServiceSeed {
+  port: number;
+  protocol: "tcp" | "udp";
+  name: string;
+  description: string;
 }
 
 export type DeviceGroup = { id: string; name: string; memberIps: string[] };

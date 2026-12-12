@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
-import type { DeviceCategory, DeviceGroup, DeviceOverlay } from "../shared/types";
+import { DEVICE_CATEGORIES, type DeviceCategory, type DeviceGroup, type DeviceOverlay } from "../shared/types";
 import { DeviceRepo, GroupRepo, ImportLedger } from "./repos";
 import { nowIso } from "./index";
 
@@ -23,7 +23,10 @@ interface InventoryFile {
   groups?: DeviceGroup[];
 }
 
-const CATEGORY_SET: ReadonlySet<string> = new Set(["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"]);
+// Legacy inventory files only ever carry the original six categories, but
+// validating against the full shared list keeps the importer honest if an
+// operator hand-edits inventory.json with a newer category.
+const CATEGORY_SET: ReadonlySet<string> = new Set(DEVICE_CATEGORIES);
 
 /**
  * One-shot migration of the legacy JSON state into SQLite, run before the
