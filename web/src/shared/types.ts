@@ -415,6 +415,182 @@ export interface RouterStatus {
 }
 
 // ---------------------------------------------------------------------------
+// DNS integration (Phase 3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Capability flags — each one is *detected* against the connected instance
+ * (a 404/405 means the instance does not serve that subsystem). Operations
+ * first check their capability and answer with an explicit "unsupported"
+ * result instead of pretending success.
+ */
+export interface DnsCapabilities {
+  queryLog: boolean;
+  clients: boolean;
+  filtering: boolean;
+  rewrites: boolean;
+  accessList: boolean;
+  blockedServices: boolean;
+  stats: boolean;
+}
+
+export type DnsProviderId = "adguard";
+
+export interface DnsConfig {
+  provider: DnsProviderId;
+  baseUrl: string;
+  username: string;
+  password?: string;
+  /**
+   * Write-side DNS control is opt-in for every provider: blocklist edits,
+   * client changes, rule rewrites, and access-list rewrites can lock
+   * legitimate clients out of the network, so the operator must explicitly
+   * enable them. Reads, query-log ingestion, and status are unaffected.
+   */
+  enableWriteControl?: boolean;
+}
+
+/** Credential-free view of the stored DNS configuration (never secrets). */
+export interface DnsConfigView {
+  provider: DnsConfig["provider"];
+  baseUrl: string;
+  username: string;
+  enableWriteControl: boolean;
+  hasPassword: boolean;
+}
+
+/** Server status as reported by the DNS instance (version, protection). */
+export interface DnsServerStatus {
+  version: string;
+  protectionEnabled: boolean;
+  running: boolean;
+  dnsPort: number | null;
+  httpPort: number | null;
+  startTime: string | null;
+  /** Protection-disabled countdown in ms; null when protection is on. */
+  protectionDisabledDurationMs: number | null;
+}
+
+export interface DnsStatus {
+  configured: boolean;
+  providerId?: string | null;
+  connected: boolean;
+  reachable: boolean;
+  capabilities?: DnsCapabilities | null;
+  message?: string | null;
+  lastCheckedAt?: string | null;
+  /** Server status captured at connect time (version, protection state). */
+  server?: DnsServerStatus | null;
+  config?: DnsConfigView | null;
+}
+
+/** One DNS query as read from the provider's query log. */
+export interface DnsQueryEntry {
+  time: string;
+  /** Client IP as seen by the DNS server. */
+  client: string;
+  /** Matched persistent-client name; null when the client is unmatched. */
+  clientName: string | null;
+  proto: string | null;
+  question: { name: string; type: string; class: string };
+  /** DNS answer status code (OK, NOERROR, NXDOMAIN, ...). */
+  status: string;
+  /** Why the query got its answer (FilteredBlackList, Rewrite, ...). */
+  reason: string;
+  answers: string[];
+  cached: boolean;
+  elapsedMs: number;
+  /** Upstream that answered; null for locally-answered queries. */
+  upstream: string | null;
+  /** Rules that decided this query (filter-list id + rule text). */
+  rules: Array<{ filterListId: number; text: string }>;
+  answerDnssec: string | null;
+}
+
+/** Safe-search engine toggles as reported by the DNS instance. */
+export interface DnsSafeSearch {
+  enabled: boolean;
+  bing: boolean;
+  duckduckgo: boolean;
+  ecosia: boolean;
+  google: boolean;
+  pixabay: boolean;
+  yandex: boolean;
+  youtube: boolean;
+}
+
+/**
+ * A persistent client of the DNS instance. `ids` are IPs or CIDRs —
+ * plain-DNS clients are matched by IP; MAC-based matching would require the
+ * DNS instance to run DHCP (not the case in the reference deployment).
+ */
+export interface DnsClientInfo {
+  name: string;
+  ids: string[];
+  tags: string[];
+  filteringEnabled: boolean;
+  useGlobalSettings: boolean;
+  useGlobalBlockedServices: boolean;
+  safebrowsingEnabled: boolean;
+  parentalEnabled: boolean;
+  ignoreQuerylog: boolean;
+  ignoreStatistics: boolean;
+  upstreams: string[];
+  upstreamsCacheEnabled: boolean;
+  upstreamsCacheSize: number;
+  safeSearch: DnsSafeSearch;
+  blockedServices: string[];
+  blockedServicesTimeZone: string;
+}
+
+/** One blocklist/allowlist entry as reported by the DNS instance. */
+export interface DnsFilterListInfo {
+  url: string;
+  name: string | null;
+  enabled: boolean;
+  rulesCount: number;
+  lastUpdated: string | null;
+  id: number | null;
+}
+
+export interface DnsFilteringStatus {
+  blocklists: DnsFilterListInfo[];
+  allowlists: DnsFilterListInfo[];
+  /** Client-independent user rules (admission-list style, replaced wholesale). */
+  userRules: string[];
+  /** Filter auto-update interval **in hours** as configured on the instance. */
+  interval: number;
+  enabled: boolean;
+}
+
+export interface DnsRewrite {
+  domain: string;
+  answer: string;
+  enabled: boolean;
+}
+
+export interface DnsRewriteList {
+  rewrites: DnsRewrite[];
+  /** The rewrite kill switch (separate endpoint on the instance). */
+  enabled: boolean;
+}
+
+export interface DnsAccessList {
+  allowedClients: string[];
+  disallowedClients: string[];
+  blockedHosts: string[];
+}
+
+/** What the DNS instance would do for a host/client right now (check_host). */
+export interface DnsCheckResult {
+  reason: string;
+  rules: Array<{ filterListId: number; text: string }>;
+  serviceName: string | null;
+  cname: string | null;
+  ipAddrs: string[] | null;
+}
+
+// ---------------------------------------------------------------------------
 // Audit + auth + SSE
 // ---------------------------------------------------------------------------
 
@@ -451,6 +627,9 @@ export type ServerEvent =
   | { type: "watch_state"; payload: WatchStatus }
   | { type: "audit"; payload: AuditEntry }
   | { type: "router_status"; payload: RouterStatus }
+  // DNS instance connection status; rides the same live-update channel so
+  // the DNS view never shows a stale connected/credentials state.
+  | { type: "dns_status"; payload: DnsStatus }
   | { type: "control"; payload: ControlEventPayload }
   | { type: "inventory_changed" }
   // An alert changed state (raised alerts also ride the scan report); the
@@ -470,6 +649,10 @@ export type ApiErrorCode =
   | "conflict"
   | "unsupported_operation"
   | "router_unreachable"
+  // DNS-instance equivalents of the router codes: kept distinct so a provider
+  // credential gap is never mistaken for dashboard session expiry.
+  | "dns_auth_required"
+  | "dns_unreachable"
   // The engine command API is not configured or not answering (503).
   | "engine_unreachable"
   | "internal";

@@ -12,6 +12,7 @@ import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
+import { DnsManager } from "../services/dns-manager";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
@@ -23,6 +24,7 @@ import * as scan from "./routes/scan-routes";
 import * as devices from "./routes/device-routes";
 import * as alerts from "./routes/alert-routes";
 import * as router from "./routes/router-routes";
+import * as dns from "./routes/dns-routes";
 import * as control from "./routes/control-routes";
 import { v1Dispatch } from "./routes/v1";
 
@@ -80,6 +82,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     const routerManager = new RouterManager(join(config.dataDir, "router.json"), (status) => hub.broadcast("router_status", status));
+    const dnsManager = new DnsManager(join(config.dataDir, "dns.json"), (status) => hub.broadcast("dns_status", status));
 
     // Schedule executor is injected after ControlService because the two are
     // mutually dependent; wire the callback through a mutable holder.
@@ -100,7 +103,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, control, schedules },
         bootstrapped,
     };
 }
@@ -215,6 +218,19 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
         case "bandwidth":
             if (method === "GET") return router.handleBandwidth(request, scoped);
             break;
+        case "dns": {
+            const sub = segments[2];
+            if (method === "GET" && !sub) return dns.handleDnsStatus(scoped);
+            if (method === "PUT" && !sub) return dns.handleDnsSave(request, scoped);
+            if (method === "DELETE" && !sub) return dns.handleDnsClear(scoped);
+            if (method === "POST" && sub === "test") return dns.handleDnsTest(scoped);
+            if (method === "GET" && sub === "querylog") return dns.handleDnsQueryLog(request, scoped);
+            if (method === "GET" && sub === "clients") return dns.handleDnsClients(scoped);
+            if (method === "GET" && sub === "filtering") return dns.handleDnsFiltering(scoped);
+            if (method === "GET" && sub === "rewrites") return dns.handleDnsRewrites(scoped);
+            if (method === "GET" && sub === "access-list") return dns.handleDnsAccessList(scoped);
+            break;
+        }
         case "control": {
             const action = segments[2];
             if (method === "POST" && action === "block") return control.handleBlock(request, scoped);

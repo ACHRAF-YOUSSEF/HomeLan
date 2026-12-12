@@ -172,6 +172,40 @@ describe("HTTP surface", () => {
         expect(del.status).toBe(200);
     });
 
+    test("dns endpoints report status cleanly, validate config, and clean up", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        // Status is always available — even unconfigured it is an honest report.
+        const status = await fetch(`${base}/api/v1/dns`, { headers });
+        expect(status.status).toBe(200);
+        const statusBody = await status.json() as { data: { configured: boolean; config: unknown } };
+        expect(statusBody.data.configured).toBe(false);
+        expect(statusBody.data.config).toBeNull();
+
+        // Reads fail cleanly when nothing is configured — no probing, no simulation.
+        const querylog = await fetch(`${base}/api/v1/dns/querylog`, { headers });
+        expect(querylog.status).toBe(409);
+
+        // Unknown providers are rejected at the zod boundary.
+        const bad = await fetch(`${base}/api/v1/dns`, { method: "PUT", headers, body: JSON.stringify({ provider: "pihole", baseUrl: "http://127.0.0.1:39999", username: "admin" }) });
+        expect(bad.status).toBe(400);
+
+        // A valid config persists without connecting, and never echoes the password.
+        const save = await fetch(`${base}/api/v1/dns`, { method: "PUT", headers, body: JSON.stringify({ provider: "adguard", baseUrl: "http://127.0.0.1:39999", username: "admin", password: "dns-smoke-secret", enableWriteControl: false }) });
+        expect(save.status).toBe(200);
+        const saveBody = await save.json() as { data: { configured: boolean; config: { hasPassword: boolean } | null } };
+        expect(saveBody.data.configured).toBe(true);
+        expect(saveBody.data.config?.hasPassword).toBe(true);
+        expect(JSON.stringify(saveBody)).not.toContain("dns-smoke-secret");
+
+        // Clean up so later tests stay state-free.
+        const del = await fetch(`${base}/api/v1/dns`, { method: "DELETE", headers });
+        expect(del.status).toBe(200);
+        const after = await fetch(`${base}/api/v1/dns`, { headers });
+        const afterBody = await after.json() as { data: { configured: boolean } };
+        expect(afterBody.data.configured).toBe(false);
+    });
+
     test("groups round-trip through SQLite and clean up after themselves", async () => {
         const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 

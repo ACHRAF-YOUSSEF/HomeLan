@@ -1,5 +1,6 @@
 import type { ApiErrorCode } from "../../shared/types";
 import { RouterError } from "../../router-integrations/types";
+import { DnsError } from "../../dns-integrations/types";
 import { EngineError } from "../../services/engine-client";
 
 /** Well-formed JSON response with the right status. */
@@ -42,6 +43,22 @@ export function toErrorResponse(error: unknown): Response {
       : error.code === "unreachable" ? 502
       : 500;
     return jsonResponse({ error: { code: mapRouterCode(error.code), message: error.message } }, status);
+  }
+  if (error instanceof DnsError) {
+    // Same honest mapping as the router: auth gaps stay distinct from
+    // dashboard session expiry, absent capabilities are 501s, and an
+    // unreachable instance is a 502 — never a simulated success.
+    const status =
+      error.code === "unauthorized" ? 401
+      : error.code === "unsupported_operation" ? 501
+      : error.code === "unreachable" ? 502
+      : 500;
+    const code: ApiErrorCode =
+      error.code === "unauthorized" ? "dns_auth_required"
+      : error.code === "unsupported_operation" ? "unsupported_operation"
+      : error.code === "unreachable" ? "dns_unreachable"
+      : "internal";
+    return jsonResponse({ error: { code, message: error.message } }, status);
   }
   if (error instanceof EngineError) {
     // Engine-side validation failures are client errors end to end — the

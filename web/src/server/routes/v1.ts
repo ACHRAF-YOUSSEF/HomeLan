@@ -89,6 +89,15 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
         })
         .strict(),
     "POST /router/diagnostics": z.object({ password: z.string().optional() }).strict(),
+    "PUT /dns": z
+        .object({
+            provider: z.enum(["adguard"]),
+            baseUrl: z.string(),
+            username: z.string(),
+            password: z.string().optional(),
+            enableWriteControl: z.boolean().optional(),
+        })
+        .strict(),
 };
 
 /** Finds the schema for a request, or null when the route has no body contract. */

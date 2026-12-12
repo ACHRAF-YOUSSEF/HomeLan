@@ -4,6 +4,7 @@ import type { AuditSink } from "../../services/audit-log";
 import type { DeviceStore } from "../../services/device-store";
 import type { ControlService } from "../../services/control-service";
 import type { RouterManager } from "../../services/router-manager";
+import type { DnsManager } from "../../services/dns-manager";
 import type { EngineClient } from "../../services/engine-client";
 import type { ScheduleStore } from "../../services/scheduler";
 import type { WatchManager } from "../../services/watch-manager";
@@ -32,6 +33,8 @@ export interface AppContext {
     session: AuthSession | null;
     watch: WatchManager;
     routerManager: RouterManager;
+    /** DNS instance integration (Phase 3): AdGuard Home and beyond. */
+    dnsManager: DnsManager;
     control: ControlService;
     schedules: ScheduleStore;
 }
