@@ -93,6 +93,10 @@ describe("HTTP surface", () => {
 
         const audit = await (await fetch(`${base}/api/audit?limit=5`, { headers })).json() as { entries: unknown[] };
         expect(Array.isArray(audit.entries)).toBe(true);
+
+        // History now comes from SQLite (empty on a fresh instance, not an error).
+        const history = await (await fetch(`${base}/api/history?limit=5`, { headers })).json() as { scans: unknown[] };
+        expect(Array.isArray(history.scans)).toBe(true);
     });
 
     test("router diagnostics and client sync require authentication", async () => {
@@ -137,6 +141,27 @@ describe("HTTP surface", () => {
 
         // Clean up so later tests stay state-free.
         const del = await fetch(`${base}/api/router`, { method: "DELETE", headers });
+        expect(del.status).toBe(200);
+    });
+
+    test("groups round-trip through SQLite and clean up after themselves", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        const create = await fetch(`${base}/api/groups`, { method: "POST", headers, body: JSON.stringify({ name: "Test Group" }) });
+        expect(create.status).toBe(201);
+        const group = await create.json() as { id: string; name: string };
+        expect(group.name).toBe("Test Group");
+
+        const add = await fetch(`${base}/api/groups/${group.id}/members`, { method: "POST", headers, body: JSON.stringify({ ip: "10.9.8.7" }) });
+        expect(add.status).toBe(201);
+
+        const list = await (await fetch(`${base}/api/devices`, { headers })).json() as { groups: Array<{ id: string; memberIps: string[] }> };
+        expect(list.groups.find((g) => g.id === group.id)?.memberIps).toEqual(["10.9.8.7"]);
+
+        // Removing the member and the group leaves no trace behind.
+        const removeMember = await fetch(`${base}/api/groups/${group.id}/members?ip=10.9.8.7`, { method: "DELETE", headers });
+        expect(removeMember.status).toBe(200);
+        const del = await fetch(`${base}/api/groups/${group.id}`, { method: "DELETE", headers });
         expect(del.status).toBe(200);
     });
 

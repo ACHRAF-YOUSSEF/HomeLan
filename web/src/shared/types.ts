@@ -114,6 +114,9 @@ export interface PortScanResult {
 // History (mirrors the Rust history.json document)
 // ---------------------------------------------------------------------------
 
+/** Who performed a discovery sweep, recorded with every history entry. */
+export type ScanSource = "cli" | "engine" | "scheduled";
+
 export interface HistoryScan {
   timestamp: string;
   subnet: string;

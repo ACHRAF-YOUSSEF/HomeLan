@@ -2,26 +2,41 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AuditEntry } from "../shared/types";
 
+/** The fields every audit entry carries, whatever the backing store. */
+export interface AuditInput {
+    actor: string;
+    action: string;
+    target?: { ip: string; name?: string } | null;
+    detail: string;
+    result: "ok" | "error";
+    error?: string | null;
+}
+
+/**
+ * The audit seam services write through and the dashboard reads from.
+ * Two implementations exist: {@link AuditLog} (the legacy JSONL file — kept
+ * for the migration backup and its tests) and `AuditRepo` (SQLite, the
+ * authoritative store since Phase 1). Structural typing keeps them
+ * interchangeable; only one is wired into the running server.
+ */
+export interface AuditSink {
+    append(input: AuditInput): AuditEntry;
+    readTail(limit?: number): AuditEntry[];
+}
+
 /**
  * Append-only JSONL audit log for every administrative and control operation.
  * Entries are never rewritten or deleted by the application; operators who
  * want rotation can manage the file externally (a local admin tool keeps the
  * trail intact by design).
  */
-export class AuditLog {
+export class AuditLog implements AuditSink {
     constructor(private readonly path: string) {
         mkdirSync(dirname(this.path), { recursive: true });
     }
 
     /** Appends one entry; returns it so callers can also broadcast it. */
-    append(input: {
-        actor: string;
-        action: string;
-        target?: { ip: string; name?: string } | null;
-        detail: string;
-        result: "ok" | "error";
-        error?: string | null;
-    }): AuditEntry {
+    append(input: AuditInput): AuditEntry {
         const entry: AuditEntry = {
             timestamp: new Date().toISOString(),
             actor: input.actor,

@@ -7,6 +7,7 @@ import type {
   DeviceRecord,
   HistoryScan,
   InternetAccessState,
+  ScanSource,
   ScannedDevice,
 } from "../shared/types";
 import { nowIso } from "./index";
@@ -136,7 +137,7 @@ export class DeviceRepo {
   }
 
   /** Marks devices that were in-scope for `subnet` this sweep but absent as offline. */
-  markAbsentOffline(subnet: string, seenIps: readonly string[], scannedAt: string): number {
+  markAbsentOffline(subnet: string, seenIps: readonly string[]): number {
     if (seenIps.length === 0) {
       return (
         this.db
@@ -159,7 +160,7 @@ export class DeviceRepo {
   /** Admin overlay edits; only defined fields are written. */
   setAdminFields(ip: string, patch: { name?: string | null; category?: DeviceCategory; trusted?: boolean }): void {
     const sets: string[] = [];
-    const values: unknown[] = [];
+    const values: Array<string | number | null> = [];
     if (patch.name !== undefined) {
       sets.push("name = ?");
       values.push(patch.name === null || patch.name.trim() === "" ? null : patch.name.trim().slice(0, 64));
@@ -188,6 +189,18 @@ export class DeviceRepo {
     const result = this.db
       .query("UPDATE devices SET open_ports = ? WHERE ip = ?")
       .run(JSON.stringify(ports), ip);
+    return result.changes > 0;
+  }
+
+  /**
+   * Fills in observation fields a router listing supplied but the scan never
+   * saw. COALESCE keeps this fill-only: fields the registry already knows are
+   * never overwritten, mirroring the in-memory enrichment semantics.
+   */
+  enrichFromRouter(ip: string, observed: { hostname?: string | null; mac?: string | null; vendor?: string | null }): boolean {
+    const result = this.db
+      .query("UPDATE devices SET hostname = COALESCE(hostname, ?), mac = COALESCE(mac, ?), vendor = COALESCE(vendor, ?) WHERE ip = ?")
+      .run(observed.hostname ?? null, observed.mac ?? null, observed.vendor ?? null, ip);
     return result.changes > 0;
   }
 }
@@ -280,12 +293,12 @@ export class AuditRepo {
     };
     this.db
       .query("INSERT INTO audit_logs (timestamp, actor, action, target, detail, result, error) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(entry.timestamp, entry.actor, entry.action, entry.target ? JSON.stringify(entry.target) : null, entry.detail, entry.result, entry.error);
+      .run(entry.timestamp, entry.actor, entry.action, entry.target ? JSON.stringify(entry.target) : null, entry.detail, entry.result, entry.error ?? null);
     return entry;
   }
 
   /** Newest entries first — the audit view contract. */
-  readTail(limit: number): AuditEntry[] {
+  readTail(limit = 200): AuditEntry[] {
     const rows = this.db
       .query("SELECT timestamp, actor, action, target, detail, result, error FROM audit_logs ORDER BY id DESC LIMIT ?")
       .all(limit) as AuditRow[];
@@ -318,7 +331,7 @@ export class ScanRepo {
    * Returns the scan id. `source` says who performed it; the engine path is
    * the default once the dashboard stops spawning the CLI.
    */
-  record(subnet: string, scannedAt: string, devices: ScannedDevice[], source: "cli" | "engine" | "scheduled"): number {
+  record(subnet: string, scannedAt: string, devices: ScannedDevice[], source: ScanSource): number {
     const insertScan = this.db.query("INSERT INTO scans (subnet, scanned_at, device_count, source) VALUES (?, ?, ?, ?)");
     const insertDevice = this.db.query("INSERT INTO scan_devices (scan_id, ip, hostname, mac) VALUES (?, ?, ?, ?)");
     const store = this.db.transaction((): number => {

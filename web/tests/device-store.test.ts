@@ -1,4 +1,8 @@
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { openDatabase } from "../src/db/index";
+import { runMigrations } from "../src/db/migrations";
+import { DeviceRepo, ScanRepo } from "../src/db/repos";
 import { DeviceStore } from "../src/services/device-store";
 import type { DeviceOverlay, ScannedDevice } from "../src/shared/types";
 
@@ -153,5 +157,85 @@ describe("DeviceStore.mergeRouterClients (router-sourced enrichment)", () => {
         const merged = store.mergeRouterClients([{ name: "ghost" }, { ip: null, mac: null }]);
         expect(merged.added).toBe(0);
         expect(store.list()).toHaveLength(0);
+    });
+});
+
+describe("DeviceStore write-through persistence", () => {
+    function persistedStore() {
+        const db = openDatabase(":memory:");
+        runMigrations(db, join(import.meta.dir, "..", "src", "db", "migrations"));
+        const make = () => new DeviceStore(undefined, { devices: new DeviceRepo(db), scans: new ScanRepo(db) });
+        return { db, store: make(), make };
+    }
+
+    test("sweeps land in SQLite: devices, history rows, offline marking", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5", "host-a"), dev("10.0.0.6")]);
+
+        const devices = new DeviceRepo(db);
+        expect(devices.get("10.0.0.5")?.hostname).toBe("host-a");
+        expect(devices.get("10.0.0.5")?.reachable).toBe(true);
+
+        // A second sweep without .5 marks it offline in the database too.
+        store.applyScan("10.0.0.0/24", T1, [dev("10.0.0.6")]);
+        expect(devices.get("10.0.0.5")?.reachable).toBe(false);
+        expect(devices.get("10.0.0.5")?.connectionStatus).toBe("offline");
+
+        // Both sweeps are recorded as history, newest first, with evidence.
+        const scans = new ScanRepo(db).list({ limit: 10 });
+        expect(scans).toHaveLength(2);
+        expect(scans[0].devices.map((d) => d.ip)).toEqual(["10.0.0.6"]);
+        expect(scans[1].devices.map((d) => d.ip).sort()).toEqual(["10.0.0.5", "10.0.0.6"]);
+    });
+
+    test("admin/control writes are durable and survive re-hydration (restart)", () => {
+        const { db, store, make } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]);
+        store.setOverlay("10.0.0.5", { name: "Workstation", trusted: true });
+        store.setInternetAccess("10.0.0.5", "blocked", "blocked by admin");
+        store.setOpenPorts("10.0.0.5", [22]);
+
+        const revived = make(); // a fresh store over the same database
+        const record = revived.get("10.0.0.5");
+        expect(record?.name).toBe("Workstation");
+        expect(record?.trusted).toBe(true);
+        expect(record?.internetAccess).toBe("blocked");
+        expect(record?.blockReason).toBe("blocked by admin");
+        expect(record?.openPorts).toEqual([22]);
+        // Scan evidence hydrated too — the restart is invisible to users.
+        expect(record?.reachable).toBe(true);
+        expect(record?.lastSeen).toBe(T0);
+    });
+
+    test("scan merges never clobber admin fields written through earlier", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]);
+        store.setOverlay("10.0.0.5", { name: "Workstation", category: "computer" });
+
+        store.applyScan("10.0.0.0/24", T1, [dev("10.0.0.5", "renamed-by-dhcp")]);
+
+        const record = store.get("10.0.0.5");
+        expect(record?.hostname).toBe("renamed-by-dhcp"); // observation refreshed
+        expect(record?.name).toBe("Workstation"); // operator input untouched
+        expect(record?.category).toBe("computer");
+    });
+
+    test("router merges write through: new rows insert, enrichment fills gaps only", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5")]); // seen, no mac/hostname
+        store.mergeRouterClients([
+            { ip: "10.0.0.5", mac: "de:ad:be:ef:00:01", name: "known-host" },
+            { ip: "10.0.0.99", mac: "aa:bb:cc:dd:ee:ff", name: "router-only" },
+        ]);
+
+        const devices = new DeviceRepo(db);
+        const enriched = devices.get("10.0.0.5");
+        expect(enriched?.mac).toBe("DE:AD:BE:EF:00:01");
+        expect(enriched?.hostname).toBe("known-host");
+        expect(enriched?.lastScanSubnet).toBe("10.0.0.0/24"); // enrichment never re-scopes it
+
+        const added = devices.get("10.0.0.99");
+        expect(added?.hostname).toBe("router-only");
+        expect(added?.lastScanSubnet).toBeNull(); // router evidence is not sweep scope
     });
 });

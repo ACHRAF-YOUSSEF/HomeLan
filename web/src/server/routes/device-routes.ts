@@ -6,7 +6,7 @@ const CATEGORIES: ReadonlySet<string> = new Set(["computer", "smartphone", "tabl
 
 /** GET /api/devices — full registry (admin metadata included). */
 export function handleDeviceList(ctx: AppContext): Response {
-    return jsonResponse({ devices: ctx.store.list(), groups: ctx.inventory.listGroups() });
+    return jsonResponse({ devices: ctx.store.list(), groups: ctx.groups.listGroups() });
 }
 
 /** GET /api/devices/:ip — single device by IPv4 address. */
@@ -44,12 +44,10 @@ export async function handleDevicePatch(ip: string, request: Request, ctx: AppCo
     }
     if (changes.length === 0) badRequest("nothing to update: provide name, category and/or trusted");
 
-    // Persist first (inventory is the source of truth for overlays), then
-    // reflect in memory so the change is visible without waiting for a scan.
+    // The store is the single write path: it reflects the change in memory
+    // and writes through to SQLite, so the edit is durable and visible
+    // without waiting for a scan.
     const record = ctx.store.get(address)!;
-    if (patch.name !== undefined) ctx.inventory.setName(address, patch.name);
-    if (patch.category !== undefined) ctx.inventory.setCategory(address, patch.category);
-    if (patch.trusted !== undefined) ctx.inventory.setTrusted(address, patch.trusted);
     ctx.store.setOverlay(address, patch);
 
     const entry = ctx.audit.append({
@@ -71,7 +69,7 @@ export async function handleGroupCreate(request: Request, ctx: AppContext): Prom
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) badRequest("group name is required");
     if (name.length > 48) badRequest("group name too long (max 48 characters)");
-    const group = ctx.inventory.createGroup(name);
+    const group = ctx.groups.createGroup(crypto.randomUUID(), name);
     const entry = ctx.audit.append({ actor: "dashboard", action: "group_create", detail: `created '${group.name}'`, result: "ok" });
     ctx.hub.broadcast("audit", entry);
     return jsonResponse(group, 201);
@@ -79,7 +77,7 @@ export async function handleGroupCreate(request: Request, ctx: AppContext): Prom
 
 /** DELETE /api/groups/:id — remove a group. */
 export function handleGroupDelete(id: string, ctx: AppContext): Response {
-    if (!ctx.inventory.removeGroup(id)) throw new HttpError(404, "not_found", `no group with id ${id}`);
+    if (!ctx.groups.removeGroup(id)) throw new HttpError(404, "not_found", `no group with id ${id}`);
     const entry = ctx.audit.append({ actor: "dashboard", action: "group_delete", detail: `removed group ${id}`, result: "ok" });
     ctx.hub.broadcast("audit", entry);
     return jsonResponse({ ok: true });
@@ -90,8 +88,8 @@ export async function handleGroupAddMember(groupId: string, request: Request, ct
     const body = await parseBody(request);
     const ip = typeof body.ip === "string" ? body.ip.trim() : "";
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.split(".").some((p) => Number(p) > 255)) badRequest("ip must be IPv4");
-    if (!ctx.inventory.listGroups().some((g) => g.id === groupId)) throw new HttpError(404, "not_found", `no group with id ${groupId}`);
-    const added = ctx.inventory.addToGroup(groupId, ip);
+    if (!ctx.groups.hasGroup(groupId)) throw new HttpError(404, "not_found", `no group with id ${groupId}`);
+    const added = ctx.groups.addMember(groupId, ip);
     if (!added) throw new HttpError(409, "conflict", `${ip} is already a member (or group state changed)`);
     return jsonResponse({ ok: true }, 201);
 }
@@ -99,6 +97,6 @@ export async function handleGroupAddMember(groupId: string, request: Request, ct
 /** DELETE /api/groups/:id/members?ip=... — remove an IPv4 from a group. */
 export function handleGroupRemoveMember(groupId: string, request: Request, ctx: AppContext): Response {
     const ip = new URL(request.url).searchParams.get("ip") ?? "";
-    if (!ctx.inventory.removeFromGroup(groupId, ip)) throw new HttpError(404, "not_found", `member ${ip || "(none)"} not in group`);
+    if (!ctx.groups.removeMember(groupId, ip)) throw new HttpError(404, "not_found", `member ${ip || "(none)"} not in group`);
     return jsonResponse({ ok: true });
 }

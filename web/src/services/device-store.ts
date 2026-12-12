@@ -5,9 +5,25 @@ import type {
     DeviceRecord,
     InternetAccessState,
     ScanMergeReport,
+    ScanSource,
     ScannedDevice,
 } from "../shared/types";
+import type { DeviceRepo, ScanRepo } from "../db/repos";
 import { lookupVendor } from "./oui";
+
+/** Mirrors the Rust CLI's history cap so both stores age out alike. */
+const MAX_STORED_SCANS = 100;
+
+/**
+ * Durable backing for the registry. When present, every mutation writes
+ * through to SQLite (the authoritative store) in addition to the in-memory
+ * merge engine; when absent the store is purely in-memory (unit tests,
+ * embedded use).
+ */
+export interface DevicePersistence {
+    devices: DeviceRepo;
+    scans: ScanRepo;
+}
 
 /** Compares two dotted IPv4 strings octet by octet. */
 function compareIps(a: string, b: string): number {
@@ -28,17 +44,29 @@ function compareIps(a: string, b: string): number {
  *   offline but never deleted; absence from a single scan is weak evidence.
  * - Scans of *different* subnets never mark other subnets' devices offline,
  *   because they were simply not in scope for that sweep.
+ *
+ * Persistence is optional and strictly write-through: the merge engine stays
+ * the read path (fast, in one place), and SQLite mirrors every write so the
+ * registry survives restarts. Hydration seeds the engine from the database
+ * at construction; nothing here ever reads lazily.
  */
 export class DeviceStore {
     private readonly devices = new Map<string, DeviceRecord>();
     private readonly overlays: Map<string, DeviceOverlay>;
+    private readonly persistence: DevicePersistence | null;
 
-    constructor(overlays?: ReadonlyMap<string, DeviceOverlay>) {
+    constructor(overlays?: ReadonlyMap<string, DeviceOverlay>, persistence?: DevicePersistence) {
         this.overlays = new Map(overlays ?? []);
+        this.persistence = persistence ?? null;
+        if (this.persistence) {
+            for (const record of this.persistence.devices.all()) {
+                this.devices.set(record.ip, record);
+            }
+        }
     }
 
     /** Merges one discovery sweep; returns the diff that drives live events. */
-    applyScan(subnet: string, scannedAt: string, scanned: ScannedDevice[]): ScanMergeReport {
+    applyScan(subnet: string, scannedAt: string, scanned: ScannedDevice[], source: ScanSource = "cli"): ScanMergeReport {
         const seenThisSweep = new Set<string>();
         const report: ScanMergeReport = {
             subnet,
@@ -74,6 +102,7 @@ export class DeviceStore {
                 };
                 this.applyOverlay(record);
                 this.devices.set(device.ip, record);
+                this.persistence?.devices.insert(record);
                 report.added.push({ ip: device.ip, hostname: device.hostname ?? null, mac: device.mac ?? null });
                 report.newlyReachable.push(device.ip);
                 continue;
@@ -98,6 +127,7 @@ export class DeviceStore {
             existing.lastSeen = scannedAt;
             existing.connectionStatus = statusFor(existing);
             existing.lastScanSubnet = subnet;
+            this.persistence?.devices.updateFromScan(existing, subnet);
             if (changed.length > 0) {
                 report.changedFields.push(`${existing.ip}:${changed.join(",")}`);
             }
@@ -111,6 +141,16 @@ export class DeviceStore {
                 device.connectionStatus = "offline";
                 report.wentOffline.push(device.ip);
             }
+        }
+
+        // Write-through: record the sweep itself (with its device evidence)
+        // and mirror the offline marking, so a restart hydrates the same
+        // registry the engine just computed. Pruned to the CLI's cap so both
+        // stores age out alike.
+        if (this.persistence) {
+            this.persistence.scans.record(subnet, scannedAt, scanned, source);
+            this.persistence.scans.prune(MAX_STORED_SCANS);
+            this.persistence.devices.markAbsentOffline(subnet, [...seenThisSweep]);
         }
 
         return report;
@@ -143,6 +183,10 @@ export class DeviceStore {
         if (patch.name !== undefined) record.name = merged.name ?? null;
         if (patch.category !== undefined) record.category = patch.category;
         if (patch.trusted !== undefined) record.trusted = patch.trusted;
+        // Write-through: the devices table is the authoritative copy. (An
+        // overlay for an IP with no row is a no-op here; it will be applied
+        // when the device is first seen and inserted.)
+        this.persistence?.devices.setAdminFields(ip, patch);
     }
 
     getOverlayMap(): ReadonlyMap<string, DeviceOverlay> {
@@ -191,22 +235,32 @@ export class DeviceStore {
                 };
                 this.applyOverlay(record);
                 this.devices.set(record.ip, record);
+                this.persistence?.devices.insert(record);
                 added += 1;
                 continue;
             }
 
             // Enrich known device without touching reachability evidence.
             let changed = false;
+            const observed: { hostname?: string; mac?: string; vendor?: string } = {};
             if (!existing.mac && row.mac) {
                 existing.mac = row.mac.toUpperCase();
                 existing.vendor = lookupVendor(existing.mac);
+                observed.mac = existing.mac;
+                observed.vendor = existing.vendor ?? undefined;
                 changed = true;
             }
             if (!existing.hostname && row.name) {
                 existing.hostname = row.name;
+                observed.hostname = row.name;
                 changed = true;
             }
-            if (changed) enriched += 1;
+            if (changed) {
+                enriched += 1;
+                // Fill-only write-through: fields the registry already knows
+                // are never overwritten, matching the in-memory semantics.
+                this.persistence?.devices.enrichFromRouter(existing.ip, observed);
+            }
         }
 
         return { added, enriched };
@@ -218,6 +272,7 @@ export class DeviceStore {
         if (!record) return false;
         record.internetAccess = state;
         record.blockReason = reason ?? null;
+        this.persistence?.devices.setInternetAccess(ip, state, reason ?? null);
         return true;
     }
 
@@ -225,6 +280,7 @@ export class DeviceStore {
         const record = this.devices.get(ip);
         if (!record) return false;
         record.openPorts = ports;
+        this.persistence?.devices.setOpenPorts(ip, ports);
         return true;
     }
 

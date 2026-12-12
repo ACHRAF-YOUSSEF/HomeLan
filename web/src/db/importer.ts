@@ -171,7 +171,7 @@ function importInventory(db: Database, path: string, ledger: ImportLedger, repor
 
   // Overlays: merge into existing device rows; unknown IPs become placeholder
   // devices so admin metadata is never silently dropped.
-  const existing = new Map(devices.all().map((device) => [device.ip, device]));
+  const existingIps = new Set(devices.all().map((device) => device.ip));
   for (const [ip, overlay] of Object.entries(file.overlays ?? {})) {
     if (!overlay || typeof overlay !== "object") continue;
     const patch: { name?: string | null; category?: DeviceCategory; trusted?: boolean } = {};
@@ -179,7 +179,7 @@ function importInventory(db: Database, path: string, ledger: ImportLedger, repor
     if (typeof overlay.category === "string" && CATEGORY_SET.has(overlay.category)) patch.category = overlay.category as DeviceCategory;
     if (typeof overlay.trusted === "boolean") patch.trusted = overlay.trusted;
 
-    if (existing.has(ip)) {
+    if (existingIps.has(ip)) {
       devices.setAdminFields(ip, patch);
     } else {
       devices.insert({
@@ -199,7 +199,7 @@ function importInventory(db: Database, path: string, ledger: ImportLedger, repor
         openPorts: null,
         lastScanSubnet: null,
       });
-      existing.set(ip, { ip });
+      existingIps.add(ip);
       report.placeholderDevices++;
     }
     report.overlays++;

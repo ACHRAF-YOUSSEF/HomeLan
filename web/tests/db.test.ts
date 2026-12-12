@@ -180,11 +180,25 @@ describe("DeviceRepo", () => {
         repo.insert(device("10.0.0.6", { lastScanSubnet: "10.0.0.0/24" }));
         repo.insert(device("192.168.1.5", { lastScanSubnet: "192.168.1.0/24" }));
 
-        const marked = repo.markAbsentOffline("10.0.0.0/24", ["10.0.0.6"], "2026-01-01T00:05:00.000Z");
+        const marked = repo.markAbsentOffline("10.0.0.0/24", ["10.0.0.6"]);
         expect(marked).toBe(1);
         expect(repo.get("10.0.0.5")?.reachable).toBe(false);
         expect(repo.get("10.0.0.6")?.reachable).toBe(true);
         expect(repo.get("192.168.1.5")?.reachable).toBe(true); // different scope, untouched
+    });
+
+    test("enrichFromRouter fills only missing fields, never overwrites", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.5", { hostname: "known", mac: "aa:bb:cc:dd:ee:ff" }));
+
+        expect(repo.enrichFromRouter("10.0.0.5", { hostname: "new-name", mac: "11:22:33:44:55:66", vendor: "Acme" })).toBe(true);
+        const record = repo.get("10.0.0.5");
+        expect(record?.hostname).toBe("known"); // existing values win
+        expect(record?.mac).toBe("aa:bb:cc:dd:ee:ff");
+        expect(record?.vendor).toBe("Acme"); // was NULL → filled
+
+        expect(repo.enrichFromRouter("9.9.9.9", { mac: "11:22:33:44:55:66" })).toBe(false); // unknown IP
     });
 
     test("CHECK constraints reject invalid enums", () => {

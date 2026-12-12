@@ -9,6 +9,9 @@ export interface Migration {
   sql: string;
 }
 
+/** Location of the bundled migrations (src/db/migrations), relative to this module. */
+export const BUNDLED_MIGRATIONS_DIR = join(import.meta.dir, "migrations");
+
 const MIGRATION_FILE_RE = /^(\d{3})_([a-z0-9_]+)\.sql$/;
 
 /** Loads and sorts every migration file in `dir` by version number. */

@@ -1,8 +1,7 @@
 import type { AppConfig } from "../config";
 import { HttpError } from "./http";
-import type { AuditLog } from "../../services/audit-log";
+import type { AuditSink } from "../../services/audit-log";
 import type { DeviceStore } from "../../services/device-store";
-import type { InventoryService } from "../../services/inventory";
 import type { ControlService } from "../../services/control-service";
 import type { RouterManager } from "../../services/router-manager";
 import type { RustCli } from "../../services/rust-cli";
@@ -10,14 +9,18 @@ import type { ScheduleStore } from "../../services/scheduler";
 import type { WatchManager } from "../../services/watch-manager";
 import type { AuthService } from "../auth";
 import type { EventHub } from "../sse";
+import type { GroupRepo, ScanRepo } from "../../db/repos";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
     config: AppConfig;
     cli: RustCli;
     store: DeviceStore;
-    inventory: InventoryService;
-    audit: AuditLog;
+    /** Device groups, persisted in SQLite (the legacy JSON inventory is gone). */
+    groups: GroupRepo;
+    /** Scan history, persisted in SQLite. */
+    scans: ScanRepo;
+    audit: AuditSink;
     hub: EventHub;
     auth: AuthService;
     watch: WatchManager;

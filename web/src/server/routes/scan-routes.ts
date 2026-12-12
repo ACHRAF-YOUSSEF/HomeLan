@@ -1,5 +1,4 @@
-import type { DiscoverResult, HistoryDocument } from "../../shared/types";
-import { readFileSync } from "node:fs";
+import type { DiscoverResult } from "../../shared/types";
 import type { AppContext } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody, validatedInterval, validatedSubnet, validatedTimeout, validatedPortList } from "./http";
 
@@ -85,24 +84,13 @@ function requireHost(body: Record<string, unknown>): string {
     return value.trim();
 }
 
-/** GET /api/history?subnet=&limit= — reads the Rust CLI's history document. */
+/** GET /api/history?subnet=&limit= — sweeps recorded in SQLite, newest first. */
 export function handleHistory(request: Request, ctx: AppContext): Response {
     const url = new URL(request.url);
     const subnetFilter = url.searchParams.get("subnet") ?? "";
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 50) || 50, 1), 500);
 
-    let doc: HistoryDocument;
-    try {
-        doc = JSON.parse(readFileSync(ctx.config.historyPath, "utf8")) as HistoryDocument;
-    } catch {
-        // Missing/corrupt history file is not an error state for the dashboard.
-        return jsonResponse({ scans: [], note: `no readable history at ${ctx.config.historyPath}` });
-    }
-
-    const scans = (doc.scans ?? [])
-        .filter((s) => !subnetFilter || s.subnet === subnetFilter)
-        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-        .slice(0, limit);
+    const scans = ctx.scans.list({ subnet: subnetFilter || undefined, limit });
     return jsonResponse({ scans });
 }
 

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 
 /**
  * Opens the authoritative SQLite database with the project-wide pragmas:
@@ -13,6 +14,12 @@ import { chmodSync } from "node:fs";
  * ever migrates), so it is chmod 0600 wherever we can set the mode.
  */
 export function openDatabase(path: string): Database {
+  if (path !== ":memory:") {
+    // A fresh install has no data directory yet; creating it here keeps every
+    // caller (server startup, tests, future tools) from tripping over a
+    // missing parent.
+    mkdirSync(dirname(path), { recursive: true });
+  }
   const db = new Database(path);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");

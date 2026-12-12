@@ -1,10 +1,13 @@
+import type { Database } from "bun:sqlite";
 import { extname, join, resolve } from "node:path";
 import { loadConfig } from "./config";
 import { AuthService } from "./auth";
 import { EventHub } from "./sse";
-import { AuditLog } from "../services/audit-log";
+import { openDatabase } from "../db/index";
+import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
+import { importJsonState } from "../db/importer";
+import { AuditRepo, DeviceRepo, GroupRepo, ScanRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
-import { InventoryService } from "../services/inventory";
 import { RustCli } from "../services/rust-cli";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
@@ -20,15 +23,39 @@ import * as devices from "./routes/device-routes";
 import * as router from "./routes/router-routes";
 import * as control from "./routes/control-routes";
 
+/**
+ * Opens the authoritative SQLite store, applies pending migrations, and folds
+ * in any legacy JSON state (audit.jsonl, inventory.json) exactly once. The
+ * JSON originals are only ever read — they stay in place as backup.
+ */
+function openAuthoritativeStore(dataDir: string): Database {
+    const db = openDatabase(join(dataDir, "portwatch.db"));
+    const applied = runMigrations(db, BUNDLED_MIGRATIONS_DIR);
+    if (applied > 0) console.log(`[db] applied ${applied} migration(s)`);
+
+    const report = importJsonState(db, dataDir);
+    for (const warning of report.warnings) console.warn(`[db] import warning: ${warning}`);
+    if (report.imported.length > 0) {
+        console.log(
+            `[db] imported legacy JSON state (${report.imported.join(", ")}): ` +
+                `${report.auditLines} audit entries, ${report.overlays} overlays, ` +
+                `${report.groups} groups, ${report.placeholderDevices} placeholder devices`,
+        );
+    }
+    return db;
+}
+
 function buildContext(): AppContext {
     const config = loadConfig();
 
-    const inventory = new InventoryService(join(config.dataDir, "inventory.json"));
-    const store = new DeviceStore(inventory.allOverlays());
+    const db = openAuthoritativeStore(config.dataDir);
+    const store = new DeviceStore(undefined, { devices: new DeviceRepo(db), scans: new ScanRepo(db) });
+    const groups = new GroupRepo(db);
+    const scans = new ScanRepo(db);
     const cli = new RustCli(config.rustBin);
     const hub = new EventHub();
     const auth = new AuthService(config.adminPassword);
-    const audit = new AuditLog(join(config.dataDir, "audit.jsonl"));
+    const audit = new AuditRepo(db);
 
     const watch = new WatchManager({
         cli,
@@ -57,7 +84,7 @@ function buildContext(): AppContext {
         getGatewayIp: () => lastGatewayIp,
     });
 
-    return { config, cli, store, inventory, audit, hub, auth, watch, routerManager, control, schedules };
+    return { config, cli, store, groups, scans, audit, hub, auth, watch, routerManager, control, schedules };
 }
 
 // Gateway IP is refreshed on every info/discover call so it can never be blocked.

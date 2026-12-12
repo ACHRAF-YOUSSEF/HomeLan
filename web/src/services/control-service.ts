@@ -1,6 +1,6 @@
 import type { AuditEntry, DeviceRecord, ScheduledAction } from "../shared/types";
 import { HttpError, badRequest } from "../server/routes/http";
-import type { AuditLog } from "./audit-log";
+import type { AuditSink } from "./audit-log";
 import type { DeviceStore } from "./device-store";
 import type { RouterManager } from "./router-manager";
 import type { ScheduleStore } from "./scheduler";
@@ -8,7 +8,7 @@ import type { ScheduleStore } from "./scheduler";
 export interface ControlDeps {
     router: RouterManager;
     store: DeviceStore;
-    audit: AuditLog;
+    audit: AuditSink;
     hub: { broadcast(type: "audit" | "control", payload: unknown): void };
     schedules: ScheduleStore;
     protectedIps: Set<string>;
