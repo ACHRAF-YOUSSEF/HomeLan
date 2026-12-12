@@ -1,0 +1,7 @@
+# Dashboard build context (web/): source + manifests only.
+node_modules
+public/dist
+data
+tests
+*.log
+.env*

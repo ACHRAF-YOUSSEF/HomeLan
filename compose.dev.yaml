@@ -1,0 +1,34 @@
+# Homelan dev overlay — hot-reloading dashboard, isolated data volume,
+# obviously-dev credentials. Use together with the production file:
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up
+#
+# .env is still required (the engine token is fail-closed in the base file);
+# put dev values in it, e.g. HOMELAN_ENGINE_TOKEN=dev-token-change-me-000000.
+#
+# The engine keeps its production build here: Rust changes need
+# `docker compose -f compose.yaml -f compose.dev.yaml build engine`
+# (a cargo-watch loop inside the image is deliberately not shipped).
+
+services:
+  dashboard:
+    command: ["bun", "--watch", "src/server/main.ts"]
+    volumes:
+      # Live source; node_modules stays in its own volume so host and
+      # container dependencies never mix.
+      - ../web:/app
+      - dashboard-node-modules:/app/node_modules
+      - homelan-data-dev:/data
+    environment:
+      PORTWATCH_DATA_DIR: /data
+      # Dev-only: never use these values anywhere reachable from a real LAN.
+      PORTWATCH_ADMIN_PASSWORD: dev-admin-not-a-secret
+      HOMELAN_ENGINE_URL: ${HOMELAN_ENGINE_URL:-http://172.28.0.1:8787}
+
+  engine:
+    environment:
+      HOMELAN_ENGINE_TOKEN: ${HOMELAN_ENGINE_TOKEN:?HOMELAN_ENGINE_TOKEN is required — see .env.example}
+
+volumes:
+  dashboard-node-modules:
+  homelan-data-dev:

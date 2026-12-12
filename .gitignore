@@ -9,5 +9,8 @@
 /data/
 /web/data/
 
+# Secrets — .env holds the engine token and admin seed password
+.env
+
 # OS noise
 .DS_Store

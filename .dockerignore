@@ -1,0 +1,7 @@
+# Engine build context (repo root): only the Rust workspace is needed.
+# Whitelist style — everything else (web/, data/, docs/, target/) is excluded
+# so the build context stays tiny and secrets never leak into an image layer.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/

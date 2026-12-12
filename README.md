@@ -97,8 +97,8 @@ authorized router/AP interfaces.
 
 ### Stack
 
-- **Rust CLI** stays the source of truth for discovery/scanning (spawned per request, `--json` output).
-- **Bun + TypeScript backend**: HTTP server, auth (bearer tokens), SSE event hub, scan scheduling, audit log, router provider abstraction. Dependencies kept minimal (`lucide` icons only for the frontend).
+- **Rust engine** (`crates/homelan-engine`): a resident HTTP command API (discovery, port scans, watch loop) gated by a bearer token; the dashboard talks to it over HTTP and never shells out to the CLI. The standalone CLI stays fully usable on its own.
+- **Bun + TypeScript backend**: HTTP server, auth (argon2id + hashed sessions + RBAC), WebSocket event hub, scan scheduling, SQLite storage, audit log, router provider abstraction. Runtime dependency kept minimal (`zod`); `lucide` is bundled into the frontend only.
 - **Vanilla TypeScript frontend** (no UI framework): dark-themed single-page app with 11 sidebar sections — Overview, Devices, Network Scanner, Port Scanner, Device Management, Bandwidth, Network Topology, Monitoring, Scan History, Router Settings, Audit Logs.
 
 ### Quick start
@@ -120,6 +120,24 @@ is hardcoded:
 | `PORTWATCH_PROTECTED_IPS` | Comma-separated IPs that can never be blocked (e.g. your gateway) |
 | `PORTWATCH_HISTORY` | Scan history file path (defaults to `~/.local/share/portwatch/history.json`) |
 | `PORTWATCH_DATA_DIR` | Runtime state directory (inventory, audit, schedules, router config); defaults to `<repo>/data` |
+| `HOMELAN_ENGINE_URL` | Base URL of the engine command API (fail-closed: the dashboard refuses to start without it) |
+| `HOMELAN_ENGINE_TOKEN` | Bearer token for the engine (≥16 chars, fail-closed) |
+
+### Docker deployment
+
+The recommended way to run the platform is Docker Compose — two services
+(`homelan/engine` + `homelan/dashboard`), non-root, hardened, secrets via
+`.env` only:
+
+```sh
+cp .env.example .env    # then set HOMELAN_ENGINE_TOKEN (openssl rand -hex 32)
+scripts/diagnostics.sh  # read-only pre-flight checks
+docker compose up -d --build
+# open http://<host-ip>:8080
+```
+
+See [docs/deployment.md](docs/deployment.md) for operations, backups, and
+the dev overlay.
 
 ### Control safety model
 
@@ -182,12 +200,12 @@ offline, since absence from a router list is weak evidence.
 
 ```sh
 cd web
-bun test           # 84 tests: device-store merge semantics (incl. router-client
-                   # merges), scheduler, Rust CLI boundary (fake executable),
-                   # control service safety rules, validators, TP-Link protocol
-                   # round-trips (AES/RSA handshake proven decryptable server-side),
-                   # router-manager persistence (0600 config, delete-on-clear),
-                   # router-vs-dashboard auth separation, and a live-server
+bun test           # device-store merge semantics (incl. router-client merges),
+                   # scheduler, engine-client boundary, control service safety
+                   # rules, validators, TP-Link protocol round-trips (AES/RSA
+                   # handshake proven decryptable server-side), router-manager
+                   # persistence (0600 config, delete-on-clear), auth/RBAC,
+                   # /api/v1 contract + WebSocket suites, and a live-server
                    # integration suite (isolated via PORTWATCH_DATA_DIR)
 bunx tsc --noEmit  # type check frontend + backend together
 ```
@@ -199,17 +217,27 @@ router's) — no test ever contacts real hardware.
 
 ## Architecture
 
+Cargo workspace with three crates:
+
 ```
-src/
-├── main.rs        CLI definition (clap derive) + thin command handlers
-├── lib.rs         module surface for the binary and integration tests
-├── error.rs       Thiserror-based Error enum; every fallible path funnels through it
-├── ip.rs          Cidr parsing, membership tests, host enumeration, scan-size guard
-├── probing.rs     TCP connect probe, multi-port scan, port-list parsing
-├── netinfo.rs     Gateway/interface info (/proc/net/route + getifaddrs), hosts file,
-│                  reverse DNS wrapper with timeouts and a bounded semaphore gate
-├── discovery.rs   Orchestration: sweep subnet → merge ARP cache → enrich hostnames → table output
-└── history.rs     Scan records, JSON storage (atomic-ish pretty writes), change diffing, RFC3339 timestamps
+crates/
+├── portwatch-core/    shared discovery engine (no binary of its own)
+│   ├── error.rs       Thiserror-based Error enum; every fallible path funnels through it
+│   ├── ip.rs          Cidr parsing, membership tests, host enumeration, scan-size guard
+│   ├── probing.rs     TCP connect probe, multi-port scan, port-list parsing
+│   ├── netinfo.rs     Gateway/interface info (/proc/net/route + getifaddrs), hosts file,
+│   │                  reverse DNS wrapper with timeouts and a bounded semaphore gate
+│   ├── discovery.rs   Orchestration: sweep subnet → merge ARP cache → enrich hostnames
+│   └── time.rs        RFC3339 timestamp helpers
+├── portwatch-cli/     the original standalone CLI (discover/ports/info/history/watch)
+│   ├── main.rs        clap definition + thin command handlers
+│   ├── history.rs     scan records, JSON storage, change diffing
+│   └── render.rs      table output
+└── homelan-engine/    resident HTTP command API for the dashboard (token-gated, stateless)
+    ├── config.rs      env contract (HOMELAN_ENGINE_BIND/PORT/TOKEN — fail-closed)
+    ├── server.rs      tokio HTTP listener
+    ├── api.rs         route table + Bearer auth (constant-time compare)
+    └── watch.rs       resident watch state machine (portwatch-core discovery)
 ```
 
 Design notes:
