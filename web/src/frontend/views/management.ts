@@ -72,11 +72,11 @@ const module: ViewModule = {
             } else if (act === "cat-set") {
                 void handleCategory(btn.dataset.ip ?? "", btn.dataset.cat ?? "unknown");
             } else if (act === "grp-del") {
-                void store.request<unknown>(`/api/groups/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
+                void store.request<unknown>(`/api/v1/groups/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
                     .then(() => { toast("Group deleted"); return store.refreshDevices(); })
                     .catch((e) => toast((e as Error).message, "error"));
             } else if (act === "mem-remove") {
-                void store.request<unknown>(`/api/groups/${encodeURIComponent(btn.dataset.group ?? "")}/members?ip=${encodeURIComponent(btn.dataset.ip ?? "")}`, { method: "DELETE" })
+                void store.request<unknown>(`/api/v1/groups/${encodeURIComponent(btn.dataset.group ?? "")}/members?ip=${encodeURIComponent(btn.dataset.ip ?? "")}`, { method: "DELETE" })
                     .then(() => { toast("Member removed"); return store.refreshDevices(); })
                     .catch((e) => toast((e as Error).message, "error"));
             } else if (act === "grp-add-open") {
@@ -88,7 +88,7 @@ const module: ViewModule = {
             event.preventDefault();
             const name = String(new FormData(event.target as HTMLFormElement).get("name") ?? "");
             try {
-                await store.request<unknown>("/api/groups", { method: "POST", body: { name } });
+                await store.request<unknown>("/api/v1/groups", { method: "POST", body: { name } });
                 toast("Group created");
                 await store.refreshDevices();
             } catch (error) { toast((error as Error).message, "error"); }
@@ -98,7 +98,7 @@ const module: ViewModule = {
 
 async function patch(ip: string, body: Record<string, unknown>): Promise<void> {
     try {
-        await store.request<unknown>(`/api/devices/${encodeURIComponent(ip)}`, { method: "PATCH", body });
+        await store.request<unknown>(`/api/v1/devices/${encodeURIComponent(ip)}`, { method: "PATCH", body });
         toast("Updated");
         await store.refreshDevices();
     } catch (error) { toast((error as Error).message, "error"); }
@@ -121,7 +121,7 @@ async function handleAddMember(groupId: string): Promise<void> {
     });
     if (!values?.ip) return;
     try {
-        await store.request<unknown>(`/api/groups/${encodeURIComponent(groupId)}/members`, { method: "POST", body: { ip: values.ip } });
+        await store.request<unknown>(`/api/v1/groups/${encodeURIComponent(groupId)}/members`, { method: "POST", body: { ip: values.ip } });
         toast("Member added");
         await store.refreshDevices();
     } catch (error) { toast((error as Error).message, "error"); }

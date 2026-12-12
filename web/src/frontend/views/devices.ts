@@ -96,7 +96,7 @@ const module: ViewModule = {
             else if (act === "dev-block") void handleControl(ip, "block");
             else if (act === "dev-unblock") void handleControl(ip, "unblock");
             else if (act === "grp-del") {
-                void store.request<unknown>(`/api/groups/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
+                void store.request<unknown>(`/api/v1/groups/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
                     .then(() => { toast("Group deleted"); return store.refreshDevices(); })
                     .catch((e) => toast((e as Error).message, "error"));
             }
@@ -106,7 +106,7 @@ const module: ViewModule = {
             event.preventDefault();
             const name = String(new FormData(event.target as HTMLFormElement).get("name") ?? "");
             try {
-                await store.request<unknown>("/api/groups", { method: "POST", body: { name } });
+                await store.request<unknown>("/api/v1/groups", { method: "POST", body: { name } });
                 toast("Group created");
                 await store.refreshDevices();
             } catch (error) { toast((error as Error).message, "error"); }
@@ -152,7 +152,7 @@ async function handleEdit(ip: string): Promise<void> {
     });
     if (!values) return;
     try {
-        await store.request<unknown>(`/api/devices/${encodeURIComponent(ip)}`, { method: "PATCH", body: values });
+        await store.request<unknown>(`/api/v1/devices/${encodeURIComponent(ip)}`, { method: "PATCH", body: values });
         toast("Device updated");
         await store.refreshDevices();
     } catch (error) { toast((error as Error).message, "error"); }
@@ -172,7 +172,7 @@ async function handleControl(ip: string, action: "block" | "unblock"): Promise<v
     });
     if (!ok) return;
     try {
-        await store.request<unknown>(`/api/control/${action}`, { method: "POST", body: { ip, confirm: true } });
+        await store.request<unknown>(`/api/v1/control/${action}`, { method: "POST", body: { ip, confirm: true } });
         toast(action === "block" ? "Internet access blocked (router applied)" : "Block removed", "success");
         await store.refreshDevices();
     } catch (error) { toast((error as Error).message, "error", 6000); }

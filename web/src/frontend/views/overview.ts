@@ -60,14 +60,14 @@ const module: ViewModule = {
     bind(root) {
         root.querySelector('[data-act="ov-start"]')?.addEventListener("click", async () => {
             try {
-                await store.request<unknown>("/api/watch/start", { method: "POST", body: {} });
+                await store.request<unknown>("/api/v1/watch/start", { method: "POST", body: {} });
                 toast("Watch started");
                 await store.bootstrap().catch(() => store.refreshDevices());
             } catch (error) { toast((error as Error).message, "error"); }
         });
         root.querySelector('[data-act="ov-stop"]')?.addEventListener("click", async () => {
             try {
-                await store.request<unknown>("/api/watch/stop", { method: "POST" });
+                await store.request<unknown>("/api/v1/watch/stop", { method: "POST" });
                 toast("Watch stopped");
                 await store.refreshDevices();
             } catch (error) { toast((error as Error).message, "error"); }

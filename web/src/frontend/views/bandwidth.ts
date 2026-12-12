@@ -62,7 +62,7 @@ async function loadSamples(root: Element): Promise<void> {
     try {
         // The provider returns a single cumulative snapshot (or null when the
         // capability reports nothing); tolerate arrays too in case that changes.
-        const raw = await store.request<{ samples: unknown }>("/api/bandwidth");
+        const raw = await store.request<{ samples: unknown }>("/api/v1/bandwidth");
         const samples: TrafficSample[] = Array.isArray(raw.samples) ? (raw.samples as TrafficSample[])
             : raw.samples && typeof raw.samples === "object" ? [raw.samples as TrafficSample]
             : [];

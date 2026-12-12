@@ -1,0 +1,160 @@
+import { z } from "zod";
+import type { AppContext } from "./context";
+import { badRequest } from "./http";
+
+/**
+ * The versioned API surface. `/api/v1/*` reuses the existing `/api/*`
+ * routing, authentication, and per-route RBAC (minRoleFor in main.ts) —
+ * requests are rewritten to the unversioned path and forwarded — but adds
+ * the two things the legacy surface never had:
+ *
+ *  1. zod request-body schemas validated at the boundary (strict: unknown
+ *     fields are rejected instead of silently ignored), and
+ *  2. a consistent success envelope: `{ "data": ... }` on 2xx responses.
+ *
+ * Errors keep the `{ "error": { code, message } }` shape unchanged, so the
+ * frontend's error handling (and its session-clearing rules) work the same
+ * on both surfaces. The legacy surface keeps working during the migration
+ * window; the dashboard frontend has moved to v1.
+ *
+ * The engine's own HTTP API stays internal — it is never proxied here.
+ */
+
+type RouteHandler = (request: Request, ctx: AppContext) => Promise<Response>;
+
+/**
+ * Request-body schemas for every route that carries one, keyed by
+ * "METHOD /path" with `:param` placeholders for variable segments. A route
+ * absent from this map has no body contract (GETs, idempotent DELETEs,
+ * parameterless POSTs) and is forwarded unvalidated — its handler's own
+ * checks still apply.
+ */
+const BODY_SCHEMAS: Record<string, z.ZodType> = {
+    "POST /login": z
+        .object({
+            password: z.string().min(1),
+            username: z.string().min(1).optional(),
+        })
+        .strict(),
+    "POST /discover": z
+        .object({
+            subnet: z.string().nullish(),
+            timeout: z.number().nullish(),
+        })
+        .strict(),
+    "POST /ports": z
+        .object({
+            host: z.string().min(1),
+            ports: z.union([z.string(), z.array(z.number().int().min(1).max(65_535))]),
+            timeout: z.number().nullish(),
+        })
+        .strict(),
+    "POST /watch/start": z
+        .object({
+            subnet: z.string().optional(),
+            intervalSeconds: z.number().optional(),
+            timeout: z.number().optional(),
+        })
+        .strict(),
+    "PATCH /devices/:ip": z
+        .object({
+            name: z.string().nullable().optional(),
+            category: z.enum(["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"]).optional(),
+            trusted: z.boolean().optional(),
+        })
+        .strict(),
+    "POST /groups": z.object({ name: z.string() }).strict(),
+    "POST /groups/:id/members": z.object({ ip: z.string() }).strict(),
+    "POST /control/block": z
+        .object({ ip: z.string(), confirm: z.boolean().optional() })
+        .strict(),
+    "POST /control/unblock": z
+        .object({ ip: z.string(), confirm: z.boolean().optional() })
+        .strict(),
+    "POST /schedules": z
+        .object({
+            ip: z.string(),
+            action: z.enum(["block", "unblock"]),
+            at: z.string(),
+        })
+        .strict(),
+    "PUT /router": z
+        .object({
+            provider: z.enum(["openwrt", "tplink"]),
+            baseUrl: z.string(),
+            username: z.string(),
+            password: z.string().optional(),
+            enableFirewallControl: z.boolean().optional(),
+        })
+        .strict(),
+    "POST /router/diagnostics": z.object({ password: z.string().optional() }).strict(),
+};
+
+/** Finds the schema for a request, or null when the route has no body contract. */
+function findSchemaKey(method: string, segments: string[]): string | null {
+    for (const [key, schema] of Object.entries(BODY_SCHEMAS)) {
+        const [schemaMethod, pattern] = key.split(" ");
+        if (schemaMethod !== method) continue;
+        const wanted = pattern.split("/").slice(1);
+        if (wanted.length !== segments.length) continue;
+        if (wanted.every((part, i) => part.startsWith(":") || part === segments[i])) return key;
+    }
+    return null;
+}
+
+/** First validation issue as a readable message. */
+function zodMessage(error: z.ZodError): string {
+    const issue = error.issues[0];
+    if (!issue) return "invalid request body";
+    const field = issue.path.join(".");
+    return field ? `${field}: ${issue.message}` : issue.message;
+}
+
+/**
+ * Handles one /api/v1/* request: validate the body against the route's
+ * schema (if any), forward it to the unversioned router, and wrap a 2xx
+ * JSON payload in `{ data }`. Throws HttpError on validation failures so
+ * the central error handler shapes the response.
+ */
+export async function v1Dispatch(
+    request: Request,
+    ctx: AppContext,
+    route: RouteHandler,
+): Promise<Response> {
+    const url = new URL(request.url);
+    const segments = url.pathname.split("/").filter(Boolean).slice(2); // drop ["api", "v1"]
+    const method = request.method.toUpperCase();
+
+    let bodyText: string | undefined;
+    const schemaKey = findSchemaKey(method, segments);
+    if (schemaKey !== null) {
+        bodyText = await request.text();
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(bodyText);
+        } catch {
+            throw badRequest("request body must be a JSON object");
+        }
+        const result = BODY_SCHEMAS[schemaKey].safeParse(parsed);
+        if (!result.success) throw badRequest(zodMessage(result.error));
+    }
+
+    // Rewrite /api/v1/... → /api/... so routing, auth, and RBAC apply
+    // unchanged; re-send the body we already validated (when there is one).
+    url.pathname = url.pathname.replace(/^\/api\/v1(?=\/|$)/, "/api");
+    const init: RequestInit = { method: request.method, headers: request.headers };
+    if (bodyText !== undefined) init.body = bodyText;
+    const forwarded = new Request(url.toString(), init);
+
+    const response = await route(forwarded, ctx);
+
+    // Success envelope; errors and non-JSON responses (e.g. SSE during the
+    // migration window) pass through untouched.
+    const contentType = response.headers.get("Content-Type") ?? "";
+    if (!response.ok || !contentType.includes("application/json")) return response;
+    const data = await response.json();
+    return new Response(JSON.stringify({ data }), {
+        status: response.status,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+}

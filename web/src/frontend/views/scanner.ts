@@ -42,7 +42,7 @@ const module: ViewModule = {
             if (button) { button.disabled = true; button.innerHTML = `<span class="spinner"></span> Scanning…`; }
 
             try {
-                const result = await store.request<DiscoverResult>("/api/discover", {
+                const result = await store.request<DiscoverResult>("/api/v1/discover", {
                     method: "POST",
                     body: { subnet: String(form.get("subnet") ?? ""), timeout: Number(form.get("timeout") || 1) },
                 });

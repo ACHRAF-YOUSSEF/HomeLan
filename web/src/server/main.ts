@@ -22,6 +22,7 @@ import * as scan from "./routes/scan-routes";
 import * as devices from "./routes/device-routes";
 import * as router from "./routes/router-routes";
 import * as control from "./routes/control-routes";
+import { v1Dispatch } from "./routes/v1";
 
 /**
  * Opens the authoritative SQLite store, applies pending migrations, and folds
@@ -265,6 +266,11 @@ export const server = Bun.serve({
     port: ctx.config.port,
     fetch(request) {
         const url = new URL(request.url);
+        if (url.pathname.startsWith("/api/v1/")) {
+            // Versioned surface: zod body schemas + { data } envelope, on
+            // top of the routing/auth/RBAC below.
+            return v1Dispatch(request, ctx, apiRoute).catch(toErrorResponse);
+        }
         if (url.pathname.startsWith("/api/")) {
             return apiRoute(request, ctx).catch(toErrorResponse);
         }

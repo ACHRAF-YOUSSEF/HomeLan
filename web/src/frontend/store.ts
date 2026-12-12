@@ -77,20 +77,27 @@ class Store {
             // Only the dashboard's own auth code means the session died.
             // Router credential gaps (router_auth_required) must not sign
             // the operator out — the dashboard session is still valid.
-            if (response.status === 401 && code === "unauthorized" && path !== "/api/login") {
+            if (response.status === 401 && code === "unauthorized" && !path.endsWith("/login")) {
                 this.clearSession();
                 throw new Error("session expired — please sign in again");
             }
             throw new Error(message);
         }
         if (response.status === 204) return undefined as T;
-        return (await response.json()) as T;
+        const body = (await response.json()) as unknown;
+        // The versioned /api/v1 surface wraps successful payloads in
+        // `{ data }`; unwrap it so callers keep seeing plain domain types.
+        // Error bodies ({error:{code,message}}) never reach this point.
+        if (path.startsWith("/api/v1/") && body !== null && typeof body === "object" && "data" in body) {
+            return (body as { data: T }).data;
+        }
+        return body as T;
     }
 
     // ------------------------------------------------------------------ auth
 
     async login(password: string): Promise<void> {
-        const session = await this.request<{ token: string }>("/api/login", { method: "POST", body: { password } });
+        const session = await this.request<{ token: string }>("/api/v1/login", { method: "POST", body: { password } });
         this.state.token = session.token;
         localStorage.setItem(TOKEN_KEY, session.token);
         this.bootstrapped = false; // fresh session → full load below
@@ -104,7 +111,7 @@ class Store {
     }
 
     async logout(): Promise<void> {
-        try { await this.request("/api/logout", { method: "POST" }); } catch { /* offline is fine */ }
+        try { await this.request("/api/v1/logout", { method: "POST" }); } catch { /* offline is fine */ }
         this.clearSession();
         toast("Signed out");
     }
@@ -115,13 +122,13 @@ class Store {
         this.connectSse();
 
         const [devices, info, watch, router, audit, schedules, history] = await Promise.allSettled([
-            this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/devices"),
-            this.request<NetworkInfo>("/api/info"),
-            this.request<WatchStatus>("/api/watch"),
-            this.request<RouterStatus & { config?: unknown }>("/api/router"),
-            this.request<{ entries: AuditEntry[] }>("/api/audit?limit=100"),
-            this.request<{ schedules: ScheduledAction[] }>("/api/schedules"),
-            this.request<{ scans: HistoryScan[] }>("/api/history?limit=30"),
+            this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
+            this.request<NetworkInfo>("/api/v1/info"),
+            this.request<WatchStatus>("/api/v1/watch"),
+            this.request<RouterStatus & { config?: unknown }>("/api/v1/router"),
+            this.request<{ entries: AuditEntry[] }>("/api/v1/audit?limit=100"),
+            this.request<{ schedules: ScheduledAction[] }>("/api/v1/schedules"),
+            this.request<{ scans: HistoryScan[] }>("/api/v1/history?limit=30"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -196,7 +203,7 @@ class Store {
 
     async refreshDevices(): Promise<void> {
         try {
-            const v = await this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/devices");
+            const v = await this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices");
             this.state.devices = v.devices;
             if (v.groups) this.state.groups = v.groups;
             this.notify({ type: "devices" });
@@ -206,7 +213,7 @@ class Store {
     /** Pull the router status without waiting for the next SSE broadcast. */
     async refreshRouter(): Promise<void> {
         try {
-            this.state.router = await this.request<RouterStatus & { config?: unknown }>("/api/router");
+            this.state.router = await this.request<RouterStatus & { config?: unknown }>("/api/v1/router");
             this.notify({ type: "router_status" });
         } catch { /* keep last known status */ }
     }
@@ -214,8 +221,8 @@ class Store {
     /** Re-pull server-side state after an SSE reconnect (missed broadcasts). */
     private async resyncLiveState(): Promise<void> {
         const [router, watch] = await Promise.allSettled([
-            this.request<RouterStatus & { config?: unknown }>("/api/router"),
-            this.request<WatchStatus>("/api/watch"),
+            this.request<RouterStatus & { config?: unknown }>("/api/v1/router"),
+            this.request<WatchStatus>("/api/v1/watch"),
         ]);
         if (router.status === "fulfilled") this.state.router = router.value;
         if (watch.status === "fulfilled") this.state.watch = watch.value;

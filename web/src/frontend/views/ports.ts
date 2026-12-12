@@ -44,7 +44,7 @@ const module: ViewModule = {
 
             if (button) { button.disabled = true; button.innerHTML = `<span class="spinner"></span> Scanning…`; }
             try {
-                const result = await store.request<PortScanResult>("/api/ports", {
+                const result = await store.request<PortScanResult>("/api/v1/ports", {
                     method: "POST",
                     body: { host: String(form.get("host")), ports: String(form.get("ports")), timeout: Number(form.get("timeout") || 1) },
                 });

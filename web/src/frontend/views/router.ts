@@ -4,7 +4,7 @@ import { store } from "../store";
 import type { DiagnosticCheck, DiagnosticStatus, RouterClientInfo, RouterDiagnosticsReport, RouterStatus } from "../../shared/types";
 import { confirmModal, esc, fmtDateTime, iconSvg, toast } from "../ui";
 
-/** Credential-free config view as returned by GET /api/router. */
+/** Credential-free config view as returned by GET /api/v1/router. */
 interface CfgView {
     provider: string;
     baseUrl: string;
@@ -114,7 +114,7 @@ const module: ViewModule = {
             if (password) body.password = password;
 
             try {
-                await store.request<RouterStatus>("/api/router", { method: "PUT", body });
+                await store.request<RouterStatus>("/api/v1/router", { method: "PUT", body });
                 toast("Configuration saved — connecting…");
                 // Pull the new status immediately; the SSE broadcast confirms
                 // the outcome once the router login finishes.
@@ -124,7 +124,7 @@ const module: ViewModule = {
 
         root.querySelector('[data-act="router-test"]')?.addEventListener("click", async () => {
             try {
-                const result = await store.request<{ ok: boolean; status: RouterStatus }>("/api/router/test", { method: "POST" });
+                const result = await store.request<{ ok: boolean; status: RouterStatus }>("/api/v1/router/test", { method: "POST" });
                 if (result.ok) toast("Connected — capabilities detected", "success");
                 else toast(`Connection failed: ${result.status.message ?? "unknown reason"}`, "error", 6000);
             } catch (error) { toast((error as Error).message, "error"); }
@@ -149,7 +149,7 @@ async function handleClear(): Promise<void> {
     });
     if (!ok) return;
     try {
-        await store.request<RouterStatus>("/api/router", { method: "DELETE" });
+        await store.request<RouterStatus>("/api/v1/router", { method: "DELETE" });
         lastReport = null; // results belonged to the removed configuration
         lastClients = null;
         lastClientsError = null;
@@ -162,7 +162,7 @@ async function loadClients(root: Element): Promise<void> {
     if (!box) return;
     box.innerHTML = `<span class="spinner"></span>`;
     try {
-        const { clients } = await store.request<{ clients: RouterClientInfo[] }>("/api/router/clients");
+        const { clients } = await store.request<{ clients: RouterClientInfo[] }>("/api/v1/router/clients");
         lastClients = clients;
         lastClientsError = null;
         box.innerHTML = clientsTable(clients);
@@ -183,7 +183,7 @@ async function runDiagnostics(root: Element): Promise<void> {
     if (passInput) passInput.value = ""; // never keep the typed password in the DOM
 
     try {
-        const report = await store.request<RouterDiagnosticsReport>("/api/router/diagnostics", { method: "POST", body: password ? { password } : {} });
+        const report = await store.request<RouterDiagnosticsReport>("/api/v1/router/diagnostics", { method: "POST", body: password ? { password } : {} });
         lastReport = report; // survives live re-renders until the next run
         box.innerHTML = diagnosticsReport(report);
         toast(`Diagnostics complete: ${report.summary.verified} verified, ${report.summary.needsTesting} needs testing, ${report.summary.unsupported} unsupported${report.summary.errors ? `, ${report.summary.errors} errors` : ""}`, report.summary.errors > 0 ? "error" : "success", 8000);
@@ -197,7 +197,7 @@ async function syncRouterClients(root: Element): Promise<void> {
     const box = root.querySelector<HTMLElement>("#clients-box");
     if (box) box.innerHTML = `<span class="spinner"></span>`;
     try {
-        const result = await store.request<{ added: number; enriched: number; clients: RouterClientInfo[] }>("/api/router/sync-clients", { method: "POST" });
+        const result = await store.request<{ added: number; enriched: number; clients: RouterClientInfo[] }>("/api/v1/router/sync-clients", { method: "POST" });
         lastClients = result.clients;
         lastClientsError = null;
         if (box) box.innerHTML = clientsTable(result.clients);

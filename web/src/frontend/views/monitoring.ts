@@ -63,11 +63,11 @@ const module: ViewModule = {
                 const timeout = Number(root.querySelector<HTMLInputElement>("#w-timeout")?.value);
                 if (!subnet && !store.state.watch?.subnet) { toast("enter a subnet to start", "error"); return; }
                 try {
-                    await store.request<unknown>("/api/watch/start", { method: "POST", body: { ...(subnet ? { subnet } : {}), intervalSeconds, timeout } });
+                    await store.request<unknown>("/api/v1/watch/start", { method: "POST", body: { ...(subnet ? { subnet } : {}), intervalSeconds, timeout } });
                     toast("Watch started");
                 } catch (error) { toast((error as Error).message, "error"); return; }
             } else {
-                try { await store.request<unknown>(`/api/watch/${name}`, { method: "POST" }); }
+                try { await store.request<unknown>(`/api/v1/watch/${name}`, { method: "POST" }); }
                 catch (error) { toast((error as Error).message, "error"); return; }
             }
             void store.refreshDevices();
@@ -81,7 +81,7 @@ const module: ViewModule = {
         root.addEventListener("click", (event) => {
             const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-act='sched-cancel']");
             if (!btn) return;
-            void store.request<unknown>(`/api/schedules/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
+            void store.request<unknown>(`/api/v1/schedules/${encodeURIComponent(btn.dataset.id ?? "")}`, { method: "DELETE" })
                 .then(() => { toast("Schedule cancelled"); void store.refreshDevices(); })
                 .catch((e) => toast((e as Error).message, "error"));
         });
@@ -93,7 +93,7 @@ const module: ViewModule = {
             const atMs = Date.parse(local);
             if (Number.isNaN(atMs)) { toast("invalid date/time", "error"); return; }
             try {
-                await store.request<unknown>("/api/schedules", {
+                await store.request<unknown>("/api/v1/schedules", {
                     method: "POST",
                     body: { ip: String(form.get("ip")), action: String(form.get("action")), at: new Date(atMs).toISOString() },
                 });
