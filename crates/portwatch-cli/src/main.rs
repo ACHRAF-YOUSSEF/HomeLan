@@ -11,15 +11,20 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use portwatch_core::discovery;
+mod history;
+mod render;
+
+use portwatch_core::discovery::{self, DeviceEntry};
 use portwatch_core::error::{Error, Result};
-use portwatch_core::history::{
-    DeviceEntry, ScanDiff, ScanRecord, default_history_path, diff, load_history, now_rfc3339,
-    save_history,
-};
 use portwatch_core::ip::Cidr;
 use portwatch_core::netinfo;
 use portwatch_core::probing;
+use portwatch_core::time::now_rfc3339;
+
+use crate::history::{
+    ScanDiff, ScanRecord, default_history_path, diff, load_history, save_history,
+};
+use crate::render::{describe_device, print_device_table};
 
 #[derive(Parser)]
 #[command(
@@ -246,12 +251,8 @@ async fn discover_json(cidr: Cidr, args: &DiscoverArgs) -> Result<()> {
         .map(|previous| {
             let diff = diff(&previous.devices, &devices);
             ScanChangesJson {
-                added: diff.added.iter().map(discovery::describe_device).collect(),
-                removed: diff
-                    .removed
-                    .iter()
-                    .map(discovery::describe_device)
-                    .collect(),
+                added: diff.added.iter().map(describe_device).collect(),
+                removed: diff.removed.iter().map(describe_device).collect(),
             }
         });
 
@@ -368,7 +369,7 @@ async fn cmd_discover(args: DiscoverArgs) -> Result<()> {
     println!("Scanning {} ...", cidr);
 
     let devices = discovery::discover(&cidr, args.timeout).await?;
-    discovery::print_device_table(&devices);
+    print_device_table(&devices);
 
     persist_and_compare(args.history.as_ref(), &cidr.to_string(), devices)?;
     Ok(())
@@ -524,7 +525,7 @@ async fn cmd_watch(args: WatchArgs) -> Result<()> {
         match &previous {
             None => {
                 println!();
-                discovery::print_device_table(&devices);
+                print_device_table(&devices);
                 println!("Baseline recorded ({} device(s)).", devices.len());
             }
             Some(before) => print_diff(&diff(before, &devices)),
@@ -600,9 +601,9 @@ fn print_diff(scan_diff: &ScanDiff) {
 
     println!("Device changes since previous scan:");
     for added in &scan_diff.added {
-        println!("  + {}", discovery::describe_device(added));
+        println!("  + {}", describe_device(added));
     }
     for removed in &scan_diff.removed {
-        println!("  - {}", discovery::describe_device(removed));
+        println!("  - {}", describe_device(removed));
     }
 }
