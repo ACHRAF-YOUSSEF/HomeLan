@@ -28,7 +28,11 @@ export type InternetAccessState = "unknown" | "online" | "blocked";
 export type ConnectionStatus = "online" | "offline" | "never_seen";
 
 export interface DeviceRecord {
-  /** IPv4 address — the stable identity key for a local-network device. */
+  /**
+   * IPv4 address — the natural key the UI and API speak. Not the permanent
+   * identity: since the Phase 2 identity model (commit J) the device's UUID
+   * is permanent and this address is an observation that DHCP can move.
+   */
   ip: string;
   hostname?: string | null;
   mac?: string | null;
@@ -42,6 +46,14 @@ export interface DeviceRecord {
    * merge two devices on such a MAC alone.
    */
   macLocal?: boolean;
+  /**
+   * True when the resolver has flagged this row's identity as contested:
+   * another row claims the same MAC, or a MAC observation could not be
+   * attributed safely. A flag, never a verdict — nothing merges or deletes
+   * while it is set, and only an operator clears it. Undefined on records
+   * that never went through the DB mapping (defaults to not flagged).
+   */
+  identityAmbiguous?: boolean;
   /** Admin-assigned display name (overrides nothing else; purely additive). */
   name?: string | null;
   category: DeviceCategory;
@@ -70,6 +82,24 @@ export interface ScannedDevice {
    */
   vendor?: string | null;
 }
+
+/** Kinds of identity mutation recorded in the device_events log (commit J). */
+export type DeviceEventKind = "ip_changed" | "mac_changed" | "hostname_changed" | "ambiguity_detected" | "ambiguity_cleared";
+
+/** One entry of the append-only identity change log; evidence is the JSON payload. */
+export interface DeviceEvent {
+  id: number;
+  deviceId: string;
+  kind: DeviceEventKind;
+  evidence: Record<string, unknown>;
+  at: string;
+}
+
+/** Observation kinds stored in device_identities (commit J). */
+export type IdentityKind = "ip" | "mac" | "hostname";
+
+/** Where an identity observation came from. */
+export type ObservationSource = "scan" | "router" | "backfill" | "manual";
 
 /** Result of merging one scan into the device store (drives live events). */
 export interface ScanMergeReport {

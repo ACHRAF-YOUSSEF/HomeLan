@@ -1,14 +1,16 @@
 import type {
     ConnectionStatus,
     DeviceCategory,
+    DeviceEventKind,
     DeviceOverlay,
     DeviceRecord,
     InternetAccessState,
+    ObservationSource,
     ScanMergeReport,
     ScanSource,
     ScannedDevice,
 } from "../shared/types";
-import type { DeviceRepo, ScanRepo } from "../db/repos";
+import type { DeviceEventRepo, DeviceRepo, IdentityRepo, ScanRepo } from "../db/repos";
 import { isLocallyAdministered, lookupVendor } from "./oui";
 
 /** Mirrors the Rust CLI's history cap so both stores age out alike. */
@@ -18,11 +20,14 @@ const MAX_STORED_SCANS = 100;
  * Durable backing for the registry. When present, every mutation writes
  * through to SQLite (the authoritative store) in addition to the in-memory
  * merge engine; when absent the store is purely in-memory (unit tests,
- * embedded use).
+ * embedded use). The identity/event repos are optional so older callers
+ * keep working; the resolver simply skips durable bookkeeping without them.
  */
 export interface DevicePersistence {
     devices: DeviceRepo;
     scans: ScanRepo;
+    identities?: IdentityRepo;
+    events?: DeviceEventRepo;
 }
 
 /** Compares two dotted IPv4 strings octet by octet. */
@@ -78,11 +83,75 @@ export class DeviceStore {
             changedFields: [],
         };
 
+        // MACs seen so far this sweep (normalized upper-case -> IP). Used to
+        // detect the same MAC appearing at two addresses in one sweep.
+        const macSeenAt = new Map<string, string>();
+        // IPs a device was re-pointed away from this sweep, so a later entry
+        // for the origin IP is recognized as the same move, not a new device.
+        const movedFromThisSweep = new Set<string>();
+
         for (const device of scanned) {
             seenThisSweep.add(device.ip);
-            const existing = this.devices.get(device.ip);
+            let existing = this.devices.get(device.ip);
+            const normMac = device.mac ? device.mac.toUpperCase() : null;
+
+            // --- Identity resolution (commit J) --------------------------------
+            // The UUID is the permanent identity; IP/MAC/hostname are
+            // observations. Rules, deliberately conservative:
+            //  * a universally-administered MAC already belonging to a known
+            //    device, seen at a new IP, means that device moved (DHCP):
+            //    re-point its row instead of creating a duplicate — its name,
+            //    category, trust, and group memberships survive the move;
+            //  * a locally-administered (randomized) MAC never justifies a
+            //    move or a merge on its own — it flags ambiguity instead;
+            //  * the same MAC observed at two IPs in one sweep is a
+            //    collision: flag both rows, merge nothing;
+            //  * no MAC means no cross-IP claims ever — an IP alone is weak.
+            let moveFrom: DeviceRecord | undefined;
+            let ambiguityPeer: DeviceRecord | undefined;
+            let ambiguityReason = "";
+            if (normMac !== null) {
+                const seenAt = macSeenAt.get(normMac);
+                const owner = this.findDeviceByMac(normMac);
+                if (seenAt !== undefined && seenAt !== device.ip) {
+                    ambiguityReason = "mac_observed_at_two_ips_in_one_sweep";
+                    ambiguityPeer = this.devices.get(seenAt);
+                } else if (owner !== undefined && owner.ip !== device.ip) {
+                    if (isLocallyAdministered(normMac)) {
+                        ambiguityReason = "locally_administered_mac_collision";
+                        ambiguityPeer = owner;
+                    } else if (!existing) {
+                        moveFrom = owner;
+                    } else {
+                        ambiguityReason = "mac_claimed_by_two_devices";
+                        ambiguityPeer = owner;
+                    }
+                }
+                macSeenAt.set(normMac, device.ip);
+            }
+
+            if (!existing && moveFrom) {
+                // Known device moved: re-point its row at the new IP. The UUID
+                // (and everything keyed off it) is untouched.
+                const fromIp = moveFrom.ip;
+                this.devices.delete(fromIp);
+                moveFrom.ip = device.ip;
+                this.devices.set(device.ip, moveFrom);
+                this.persistence?.devices.moveIp(fromIp, device.ip);
+                this.recordEvent(moveFrom, "ip_changed", { from: fromIp, to: device.ip, mac: device.mac ?? null }, scannedAt);
+                movedFromThisSweep.add(fromIp);
+                report.changedFields.push(`${fromIp}->${device.ip}:ip_moved`);
+                existing = moveFrom; // fall through to the refresh below
+            }
 
             if (!existing) {
+                if (movedFromThisSweep.has(device.ip)) {
+                    // This IP is where a device re-pointed earlier this sweep
+                    // used to live — the sweep re-observed the move's origin.
+                    // Nothing to register; creating a row here would duplicate
+                    // the device we just moved.
+                    continue;
+                }
                 const record: DeviceRecord = {
                     ip: device.ip,
                     hostname: device.hostname ?? null,
@@ -106,6 +175,8 @@ export class DeviceStore {
                 this.applyOverlay(record);
                 this.devices.set(device.ip, record);
                 this.persistence?.devices.insert(record);
+                this.registerIdentities(record, scannedAt, "scan");
+                if (ambiguityPeer) this.flagAmbiguity(record, ambiguityPeer, ambiguityReason, normMac, scannedAt);
                 report.added.push({ ip: device.ip, hostname: device.hostname ?? null, mac: device.mac ?? null });
                 report.newlyReachable.push(device.ip);
                 continue;
@@ -113,6 +184,8 @@ export class DeviceStore {
 
             // Existing device: refresh observed fields and detect changes.
             const changed: string[] = [];
+            const prevHostname = existing.hostname;
+            const prevMac = existing.mac;
             if (device.hostname !== undefined && existing.hostname !== device.hostname) {
                 existing.hostname = device.hostname;
                 changed.push("hostname");
@@ -135,6 +208,16 @@ export class DeviceStore {
             if (changed.length > 0) {
                 report.changedFields.push(`${existing.ip}:${changed.join(",")}`);
             }
+            // Identity observations: first sightings are not "changes", only
+            // replacements of known values are.
+            if (changed.includes("hostname") && prevHostname) {
+                this.recordEvent(existing, "hostname_changed", { ip: existing.ip, from: prevHostname, to: existing.hostname }, scannedAt);
+            }
+            if (changed.includes("mac") && prevMac) {
+                this.recordEvent(existing, "mac_changed", { ip: existing.ip, from: prevMac, to: existing.mac }, scannedAt);
+            }
+            this.registerIdentities(existing, scannedAt, "scan");
+            if (ambiguityPeer) this.flagAmbiguity(existing, ambiguityPeer, ambiguityReason, normMac, scannedAt);
         }
 
         // Devices in-scope this sweep but absent are offline. Out-of-scope
@@ -158,6 +241,56 @@ export class DeviceStore {
         }
 
         return report;
+    }
+
+    /** Case-insensitive MAC lookup across the in-memory registry. */
+    private findDeviceByMac(mac: string): DeviceRecord | undefined {
+        for (const record of this.devices.values()) {
+            if (record.mac && record.mac.toUpperCase() === mac) return record;
+        }
+        return undefined;
+    }
+
+    /** The permanent UUID for a record, when durable backing exists. */
+    private deviceIdOf(record: DeviceRecord): string | undefined {
+        return this.persistence?.devices.idForIp(record.ip);
+    }
+
+    /**
+     * Records the IP/MAC/hostname observations of a settled record. Every
+     * re-observation only refreshes last_seen; the history lives in
+     * device_identities, never by overwriting the device row.
+     */
+    private registerIdentities(record: DeviceRecord, at: string, source: ObservationSource): void {
+        const identities = this.persistence?.identities;
+        const deviceId = this.deviceIdOf(record);
+        if (!identities || !deviceId) return;
+        identities.observe(deviceId, "ip", record.ip, at, source);
+        if (record.mac) identities.observe(deviceId, "mac", record.mac, at, source);
+        if (record.hostname) identities.observe(deviceId, "hostname", record.hostname, at, source);
+    }
+
+    /** Appends one entry to the identity change log (durable only). */
+    private recordEvent(record: DeviceRecord, kind: DeviceEventKind, evidence: Record<string, unknown>, at: string): void {
+        const events = this.persistence?.events;
+        const deviceId = this.deviceIdOf(record);
+        if (!events || !deviceId) return;
+        events.append(deviceId, kind, evidence, at);
+    }
+
+    /**
+     * Raises the ambiguity flag on two rows that contest the same MAC. A flag,
+     * never a verdict: neither row merges, moves, or deletes because of it,
+     * and nothing auto-clears — an operator resolves it deliberately.
+     */
+    private flagAmbiguity(a: DeviceRecord, b: DeviceRecord, reason: string, mac: string | null, at: string): void {
+        for (const record of [a, b]) {
+            record.identityAmbiguous = true;
+            this.persistence?.devices.setAmbiguity(record.ip, true);
+        }
+        const evidence = { mac, reason };
+        this.recordEvent(a, "ambiguity_detected", { ...evidence, peerIp: b.ip }, at);
+        this.recordEvent(b, "ambiguity_detected", { ...evidence, peerIp: a.ip }, at);
     }
 
     /** Updates admin-managed metadata on a known device. */
@@ -218,6 +351,12 @@ export class DeviceStore {
             if (!existing) {
                 // Create a minimal record keyed by MAC when the router gave no IP.
                 if (!row.ip) continue; // IP is our stable identity key; skip otherwise
+                // Weak evidence never duplicates a known identity: if this MAC
+                // already belongs to a registered device at another IP, the
+                // router listing is stale — or the device moved and a sweep
+                // hasn't confirmed it yet. Skip; the next sweep resolves moves
+                // authoritatively.
+                if (row.mac && this.findDeviceByMac(row.mac.toUpperCase())) continue;
                 const record: DeviceRecord = {
                     ip: row.ip,
                     hostname: row.name ?? null,
@@ -241,6 +380,7 @@ export class DeviceStore {
                 this.applyOverlay(record);
                 this.devices.set(record.ip, record);
                 this.persistence?.devices.insert(record);
+                this.registerIdentities(record, seenAt, "router");
                 added += 1;
                 continue;
             }
@@ -267,6 +407,9 @@ export class DeviceStore {
                 // Fill-only write-through: fields the registry already knows
                 // are never overwritten, matching the in-memory semantics.
                 this.persistence?.devices.enrichFromRouter(existing.ip, observed);
+                // Router-sourced observations are recorded as such — the
+                // identity log never blurs where evidence came from.
+                this.registerIdentities(existing, seenAt, "router");
             }
         }
 

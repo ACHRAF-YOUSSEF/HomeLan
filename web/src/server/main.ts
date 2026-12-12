@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AuditRepo, DeviceRepo, GroupRepo, ScanRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -51,7 +51,12 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const config = loadConfig();
 
     const db = openAuthoritativeStore(config.dataDir);
-    const store = new DeviceStore(undefined, { devices: new DeviceRepo(db), scans: new ScanRepo(db) });
+    const store = new DeviceStore(undefined, {
+        devices: new DeviceRepo(db),
+        scans: new ScanRepo(db),
+        identities: new IdentityRepo(db),
+        events: new DeviceEventRepo(db),
+    });
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
     const engine = new EngineClient({ url: config.engineUrl, token: config.engineToken });

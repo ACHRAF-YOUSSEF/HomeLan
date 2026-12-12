@@ -1,11 +1,11 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { AuditRepo, DeviceRepo, GroupRepo, ImportLedger, ScanRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, SessionRepo, UserRepo } from "../src/db/repos";
 import { importJsonState } from "../src/db/importer";
 import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
 
@@ -54,23 +54,28 @@ describe("migrations", () => {
     test("a fresh database gets the full schema (Phases 1–2), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(2);
+        expect(applied).toBe(3);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(2);
-        expect(ledger[0].version).toBe(1);
-        expect(ledger[1].version).toBe(2);
+        expect(ledger).toHaveLength(3);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
         // Commit I: devices carries the MAC provenance attribute.
         const columns = (db.query("PRAGMA table_info(devices)").all() as Array<{ name: string }>);
         expect(columns.map((c) => c.name)).toContain("mac_local");
+        // Commit J: devices carries the identity ambiguity flag.
+        expect(columns.map((c) => c.name)).toContain("identity_ambiguous");
+        // Commit J: group memberships are keyed by device UUID, not IP.
+        const memberColumns = (db.query("PRAGMA table_info(device_group_members)").all() as Array<{ name: string }>).map((c) => c.name);
+        expect(memberColumns).toContain("device_id");
+        expect(memberColumns).not.toContain("ip");
     });
 
     test("re-running migrations is a no-op", () => {
@@ -235,6 +240,103 @@ describe("GroupRepo", () => {
         expect(repo.removeGroup("g1")).toBe(false);
         expect(repo.listGroups()).toEqual([]);
         expect((db.query("SELECT count(*) AS n FROM device_group_members").get() as { n: number }).n).toBe(0); // cascade
+    });
+
+    test("memberships are stored by UUID and follow a device across IP moves", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const id = devices.idForIp("10.0.0.5");
+        expect(id).toBeDefined();
+
+        const groups = new GroupRepo(db);
+        groups.createGroup("g1", "NAS");
+        expect(groups.addMember("g1", "10.0.0.5")).toBe(true);
+
+        // DHCP moves the device: the membership follows the UUID, not the address.
+        expect(devices.moveIp("10.0.0.5", "10.0.0.9")).toBe(true);
+        expect(groups.listGroups()[0].memberIps).toEqual(["10.0.0.9"]);
+        expect(groups.removeMember("g1", "10.0.0.9")).toBe(true);
+        expect(groups.removeMember("g1", "10.0.0.5")).toBe(false); // the old IP is no longer a member
+    });
+
+    test("addMember creates a never-scanned placeholder for an unknown IP", () => {
+        const db = freshDb();
+        const groups = new GroupRepo(db);
+        groups.createGroup("g1", "Misc");
+        expect(groups.addMember("g1", "10.0.0.77")).toBe(true);
+
+        const record = new DeviceRepo(db).get("10.0.0.77");
+        expect(record?.connectionStatus).toBe("never_seen"); // claims nothing it has not observed
+        expect(record?.mac).toBeNull();
+        expect(record?.firstSeen).toBe(""); // no fabricated scan evidence
+    });
+});
+
+describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
+    test("migration 003 backfills identity observations for pre-existing devices", () => {
+        // Apply only 001+002, seed a device, then let 003 run its backfill.
+        const dir = tempDir("pw-mig-backfill-");
+        const all = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
+        for (const file of all.slice(0, 2)) copyFileSync(join(MIGRATIONS_DIR, file), join(dir, file));
+        const db = openDatabase(":memory:");
+        expect(runMigrations(db, dir)).toBe(2);
+        db.query(
+            "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
+        ).run();
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // only 003 remains
+
+        const identities = new IdentityRepo(db).listForDevice("dev-1");
+        expect(identities.map((i) => [i.kind, i.value])).toEqual([
+            ["hostname", "host-a"],
+            ["ip", "10.0.0.5"],
+            ["mac", "AA:BB:CC:DD:EE:FF"],
+        ]);
+        expect(identities.every((i) => i.observationSource === "backfill")).toBe(true);
+        expect(identities.every((i) => i.firstSeenAt === null)).toBe(true); // the device carried no evidence timestamps
+    });
+
+    test("observe is idempotent per (device, kind, value) and refreshes last_seen", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const id = devices.idForIp("10.0.0.5")!;
+        const identities = new IdentityRepo(db);
+
+        expect(identities.observe(id, "mac", "AA:BB:CC:DD:EE:FF", "2026-01-01T00:00:00.000Z", "scan")).toBe(true);
+        expect(identities.observe(id, "mac", "AA:BB:CC:DD:EE:FF", "2026-01-02T00:00:00.000Z", "scan")).toBe(false);
+
+        const row = identities.listForDevice(id).find((i) => i.kind === "mac");
+        expect(row?.firstSeenAt).toBe("2026-01-01T00:00:00.000Z");
+        expect(row?.lastSeenAt).toBe("2026-01-02T00:00:00.000Z");
+    });
+
+    test("conflicting observations coexist — the same MAC under two devices is data, not an error", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        devices.insert(device("10.0.0.9"));
+        const idA = devices.idForIp("10.0.0.5")!;
+        const idB = devices.idForIp("10.0.0.9")!;
+        const identities = new IdentityRepo(db);
+        expect(identities.observe(idA, "mac", "F2:AA:BB:CC:DD:EE", "2026-01-01T00:00:00.000Z", "scan")).toBe(true);
+        expect(identities.observe(idB, "mac", "F2:AA:BB:CC:DD:EE", "2026-01-01T00:00:00.000Z", "scan")).toBe(true);
+        expect(identities.listForDevice(idA)).toHaveLength(1);
+        expect(identities.listForDevice(idB)).toHaveLength(1);
+    });
+
+    test("device events are append-only, newest first, with parsed evidence", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const id = devices.idForIp("10.0.0.5")!;
+        const events = new DeviceEventRepo(db);
+        events.append(id, "ip_changed", { from: "10.0.0.5", to: "10.0.0.9" }, "2026-01-01T00:00:00.000Z");
+        events.append(id, "mac_changed", { from: "AA", to: "BB" }, "2026-01-02T00:00:00.000Z");
+
+        const listed = events.listForDevice(id);
+        expect(listed.map((e) => e.kind)).toEqual(["mac_changed", "ip_changed"]);
+        expect(listed[1].evidence).toEqual({ from: "10.0.0.5", to: "10.0.0.9" });
     });
 });
 

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { DeviceRepo, ScanRepo } from "../src/db/repos";
+import { DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo } from "../src/db/repos";
 import { DeviceStore } from "../src/services/device-store";
 import type { DeviceOverlay, ScannedDevice } from "../src/shared/types";
 
@@ -12,6 +12,20 @@ const T2 = "2026-01-01T00:10:00.000Z";
 
 function dev(ip: string, hostname: string | null = null, mac: string | null = null): ScannedDevice {
     return { ip, hostname, mac };
+}
+
+/** A store backed by a fresh migrated in-memory SQLite database. */
+function persistedStore() {
+    const db = openDatabase(":memory:");
+    runMigrations(db, join(import.meta.dir, "..", "src", "db", "migrations"));
+    const make = () =>
+        new DeviceStore(undefined, {
+            devices: new DeviceRepo(db),
+            scans: new ScanRepo(db),
+            identities: new IdentityRepo(db),
+            events: new DeviceEventRepo(db),
+        });
+    return { db, store: make(), make };
 }
 
 describe("DeviceStore.applyScan merge semantics", () => {
@@ -130,6 +144,136 @@ describe("DeviceStore OUI enrichment (commit I)", () => {
     });
 });
 
+describe("DeviceStore identity resolution (commit J)", () => {
+    // Universally administered (LAA bit clear) vs randomized-style MACs.
+    const UNIVERSAL = "B8:27:EB:00:11:22:33";
+    const LOCALLY = "F2:AA:BB:CC:DD:EE";
+
+    test("a known device observed at a new IP moves; UUID, overlay, and membership survive", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        store.setOverlay("10.0.0.5", { name: "Lab NAS" });
+        const devices = new DeviceRepo(db);
+        const id = devices.idForIp("10.0.0.5");
+        const groups = new GroupRepo(db);
+        groups.createGroup("g1", "NAS");
+        groups.addMember("g1", "10.0.0.5");
+
+        const report = store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: UNIVERSAL }]);
+
+        // The registry followed the device; nothing was duplicated.
+        expect(store.get("10.0.0.5")).toBeUndefined();
+        const moved = store.get("10.0.0.9");
+        expect(moved?.mac).toBe(UNIVERSAL);
+        expect(moved?.name).toBe("Lab NAS"); // overlay survives the move
+        expect(report.added).toHaveLength(0);
+        expect(report.changedFields.some((c) => c.includes("10.0.0.5->10.0.0.9"))).toBe(true);
+
+        // The same UUID, the same group membership — the point of UUID identity.
+        expect(devices.idForIp("10.0.0.9")).toBe(id);
+        expect(groups.listGroups()[0].memberIps).toEqual(["10.0.0.9"]);
+
+        // The move is logged with evidence; both IPs remain queryable as history.
+        const events = new DeviceEventRepo(db).listForDevice(id!);
+        expect(events[0].kind).toBe("ip_changed");
+        expect(events[0].evidence).toEqual({ from: "10.0.0.5", to: "10.0.0.9", mac: UNIVERSAL });
+        const identities = new IdentityRepo(db).listForDevice(id!);
+        const ips = identities.filter((i) => i.kind === "ip").map((i) => i.value);
+        expect(ips).toContain("10.0.0.5"); // history of where the device lived
+        expect(ips).toContain("10.0.0.9");
+    });
+
+    test("a locally-administered MAC never justifies a move — both rows stay, both flagged", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: LOCALLY }]);
+        const report = store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: LOCALLY }]);
+
+        expect(store.get("10.0.0.5")).toBeDefined(); // no move happened
+        expect(store.get("10.0.0.9")).toBeDefined(); // separate row, not a merge
+        expect(report.added).toHaveLength(1);
+        expect(store.get("10.0.0.5")?.identityAmbiguous).toBe(true);
+        expect(store.get("10.0.0.9")?.identityAmbiguous).toBe(true);
+        expect(new DeviceRepo(db).get("10.0.0.5")?.identityAmbiguous).toBe(true); // mirrored to SQLite
+
+        const id = new DeviceRepo(db).idForIp("10.0.0.5")!;
+        const events = new DeviceEventRepo(db).listForDevice(id);
+        expect(events[0].kind).toBe("ambiguity_detected");
+        expect(events[0].evidence.reason).toBe("locally_administered_mac_collision");
+        expect(events[0].evidence.peerIp).toBe("10.0.0.9");
+    });
+
+    test("the same MAC at two IPs in one sweep is a collision: flag both, merge nothing", () => {
+        const { store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        store.applyScan("10.0.0.0/24", T1, [
+            { ip: "10.0.0.5", mac: UNIVERSAL },
+            { ip: "10.0.0.9", mac: UNIVERSAL },
+        ]);
+        expect(store.get("10.0.0.5")?.identityAmbiguous).toBe(true);
+        expect(store.get("10.0.0.9")?.identityAmbiguous).toBe(true);
+    });
+
+    test("a MAC change on the same IP is mac_changed history, not ambiguity", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.5", mac: "00:16:CB:44:55:66" }]);
+
+        const record = store.get("10.0.0.5");
+        expect(record?.mac).toBe("00:16:CB:44:55:66");
+        expect(record?.identityAmbiguous).toBeFalsy();
+        const id = new DeviceRepo(db).idForIp("10.0.0.5")!;
+        const events = new DeviceEventRepo(db).listForDevice(id);
+        expect(events.some((e) => e.kind === "mac_changed" && e.evidence.from === UNIVERSAL)).toBe(true);
+    });
+
+    test("moves work in-memory too (no persistence): the registry follows the device", () => {
+        const store = new DeviceStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: UNIVERSAL }]);
+        expect(store.get("10.0.0.5")).toBeUndefined();
+        expect(store.get("10.0.0.9")?.mac).toBe(UNIVERSAL);
+    });
+
+    test("identity observations carry their source; re-observation only refreshes last_seen", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL, hostname: "nas.local" }]);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.5", mac: UNIVERSAL, hostname: "nas.local" }]);
+
+        const id = new DeviceRepo(db).idForIp("10.0.0.5")!;
+        const identities = new IdentityRepo(db).listForDevice(id);
+        const macRow = identities.find((i) => i.kind === "mac");
+        expect(macRow?.firstSeenAt).toBe(T0);
+        expect(macRow?.lastSeenAt).toBe(T1);
+        expect(macRow?.observationSource).toBe("scan");
+        expect(identities.some((i) => i.kind === "hostname" && i.value === "nas.local")).toBe(true);
+    });
+
+    test("router-sourced observations are recorded with the router source", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5" }]); // no MAC yet
+        store.mergeRouterClients([{ ip: "10.0.0.5", mac: UNIVERSAL, name: "nas" }]);
+
+        const id = new DeviceRepo(db).idForIp("10.0.0.5")!;
+        const identities = new IdentityRepo(db).listForDevice(id);
+        expect(identities.find((i) => i.kind === "mac")?.observationSource).toBe("router");
+    });
+
+    test("a router row whose MAC belongs elsewhere never duplicates the identity", () => {
+        const { store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: UNIVERSAL }]);
+        const result = store.mergeRouterClients([{ ip: "10.0.0.9", mac: UNIVERSAL }]);
+        expect(result.added).toBe(0); // weak evidence, known identity: skip
+        expect(store.get("10.0.0.9")).toBeUndefined();
+    });
+
+    test("the ambiguity flag survives a restart (hydration reads it back)", () => {
+        const { store, make } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: LOCALLY }]);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: LOCALLY }]);
+        expect(make().get("10.0.0.5")?.identityAmbiguous).toBe(true);
+    });
+});
+
 describe("DeviceStore overlay / control fields", () => {
     test("setOverlay reflects immediately and null-clears the display name", () => {
         const store = new DeviceStore();
@@ -213,13 +357,6 @@ describe("DeviceStore.mergeRouterClients (router-sourced enrichment)", () => {
 });
 
 describe("DeviceStore write-through persistence", () => {
-    function persistedStore() {
-        const db = openDatabase(":memory:");
-        runMigrations(db, join(import.meta.dir, "..", "src", "db", "migrations"));
-        const make = () => new DeviceStore(undefined, { devices: new DeviceRepo(db), scans: new ScanRepo(db) });
-        return { db, store: make(), make };
-    }
-
     test("sweeps land in SQLite: devices, history rows, offline marking", () => {
         const { db, store } = persistedStore();
         store.applyScan("10.0.0.0/24", T0, [dev("10.0.0.5", "host-a"), dev("10.0.0.6")]);

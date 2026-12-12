@@ -1,12 +1,17 @@
 import type { Database } from "bun:sqlite";
+export type { DeviceEventKind, IdentityKind, ObservationSource };
+
 import type {
   AuditEntry,
   ConnectionStatus,
   DeviceCategory,
+  DeviceEventKind,
   DeviceGroup,
   DeviceRecord,
   HistoryScan,
+  IdentityKind,
   InternetAccessState,
+  ObservationSource,
   ScanSource,
   ScannedDevice,
 } from "../shared/types";
@@ -23,6 +28,7 @@ interface DeviceRow {
   mac: string | null;
   vendor: string | null;
   mac_local: number;
+  identity_ambiguous: number;
   name: string | null;
   category: string;
   trusted: number;
@@ -45,6 +51,7 @@ function rowToDevice(row: DeviceRow): DeviceRecord {
     // The LAA bit is a property of the MAC string itself: with a MAC present
     // the value is always meaningful; without one the field makes no claim.
     macLocal: row.mac ? row.mac_local === 1 : undefined,
+    identityAmbiguous: row.identity_ambiguous === 1,
     name: row.name,
     category: row.category as DeviceCategory,
     trusted: row.trusted === 1,
@@ -224,10 +231,127 @@ export class DeviceRepo {
       .run(macLocal, macLocal, observed.hostname ?? null, observed.mac ?? null, observed.vendor ?? null, ip);
     return result.changes > 0;
   }
+
+  /**
+   * Re-points a device row at a new IPv4 address (DHCP move). The UUID,
+   * overlay fields, and group memberships are untouched — that is the whole
+   * point of the identity model. The old IP stays queryable through
+   * device_identities / device_events history.
+   */
+  moveIp(fromIp: string, toIp: string): boolean {
+    const result = this.db.query("UPDATE devices SET ip = ? WHERE ip = ?").run(toIp, fromIp);
+    return result.changes > 0;
+  }
+
+  /** Raises or clears the ambiguity flag. A flag, never a verdict. */
+  setAmbiguity(ip: string, ambiguous: boolean): boolean {
+    const result = this.db.query("UPDATE devices SET identity_ambiguous = ? WHERE ip = ?").run(ambiguous ? 1 : 0, ip);
+    return result.changes > 0;
+  }
+
+  /** The permanent UUID for an IP, or undefined when no row claims it. */
+  idForIp(ip: string): string | undefined {
+    const row = this.db.query("SELECT id FROM devices WHERE ip = ?").get(ip) as { id: string } | undefined;
+    return row?.id;
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Groups (Phase 1: IP-keyed memberships; Phase 2 re-keys onto device UUIDs)
+// Device identities (commit J): IP/MAC/hostname are observations of the
+// permanent UUID identity, recorded here. Conflicting observations (the same
+// MAC under two device rows) are legitimate data — (kind, value) is
+// deliberately not unique — and are the signal the resolver raises the
+// ambiguity flag on.
+// ---------------------------------------------------------------------------
+
+export class IdentityRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Records one observation for a device. Re-observing the same (device,
+   * kind, value) only refreshes last_seen_at; a first observation stamps
+   * first_seen_at with the same timestamp. Returns true when the row is new.
+   */
+  observe(deviceId: string, kind: IdentityKind, value: string, at: string, source: ObservationSource): boolean {
+    const existing = this.db
+      .query("SELECT id FROM device_identities WHERE device_id = ? AND kind = ? AND value = ?")
+      .get(deviceId, kind, value) as { id: number } | null;
+    if (existing) {
+      this.db.query("UPDATE device_identities SET last_seen_at = ? WHERE id = ?").run(at, existing.id);
+      return false;
+    }
+    this.db
+      .query(
+        "INSERT INTO device_identities (device_id, kind, value, first_seen_at, last_seen_at, observation_source) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(deviceId, kind, value, at, at, source);
+    return true;
+  }
+
+  /** Resolves an observation to its device row id, or undefined when unknown. */
+  deviceIdForValue(kind: IdentityKind, value: string): string | undefined {
+    const row = this.db
+      .query("SELECT device_id FROM device_identities WHERE kind = ? AND value = ? LIMIT 1")
+      .get(kind, value) as { device_id: string } | null;
+    return row?.device_id;
+  }
+
+  listForDevice(deviceId: string): Array<{ kind: IdentityKind; value: string; firstSeenAt: string | null; lastSeenAt: string | null; observationSource: ObservationSource }> {
+    return (
+      this.db
+        .query("SELECT kind, value, first_seen_at, last_seen_at, observation_source FROM device_identities WHERE device_id = ? ORDER BY kind, value")
+        .all(deviceId) as Array<{ kind: IdentityKind; value: string; first_seen_at: string | null; last_seen_at: string | null; observation_source: ObservationSource }>
+    ).map((row) => ({ kind: row.kind, value: row.value, firstSeenAt: row.first_seen_at, lastSeenAt: row.last_seen_at, observationSource: row.observation_source }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Device events (commit J): an append-only log of every identity mutation,
+// each carrying its evidence so contested merges stay auditable.
+// ---------------------------------------------------------------------------
+
+export class DeviceEventRepo {
+  constructor(private readonly db: Database) {}
+
+  append(deviceId: string, kind: DeviceEventKind, evidence: Record<string, unknown>, at: string): void {
+    this.db
+      .query("INSERT INTO device_events (device_id, kind, evidence, at) VALUES (?, ?, ?, ?)")
+      .run(deviceId, kind, JSON.stringify(evidence), at);
+  }
+
+  listForDevice(deviceId: string, limit = 50): Array<{ id: number; kind: DeviceEventKind; evidence: Record<string, unknown>; at: string }> {
+    return (
+      this.db
+        .query("SELECT id, kind, evidence, at FROM device_events WHERE device_id = ? ORDER BY id DESC LIMIT ?")
+        .all(deviceId, limit) as Array<{ id: number; kind: DeviceEventKind; evidence: string; at: string }>
+    ).map((row) => ({ id: row.id, kind: row.kind, evidence: JSON.parse(row.evidence) as Record<string, unknown>, at: row.at }));
+  }
+}
+
+/**
+ * Creates a never-scanned placeholder device row so operator-declared
+ * references (group memberships, imported overlays) never point at nothing.
+ * The row honestly claims nothing: no MAC, no evidence, 'never_seen'.
+ * Returns false when a row for the IP already exists.
+ */
+export function ensurePlaceholderDevice(db: Database, ip: string): boolean {
+  const exists = db.query("SELECT 1 FROM devices WHERE ip = ?").get(ip) != null;
+  if (exists) return false;
+  db.query(
+    `INSERT INTO devices (id, ip, hostname, mac, vendor, name, category, trusted,
+       first_seen_at, last_seen_at, reachable, connection_status, internet_access,
+       block_reason, open_ports, last_scan_subnet)
+     VALUES (?, ?, NULL, NULL, NULL, NULL, 'unknown', 0, NULL, NULL, 0, 'never_seen', 'unknown', NULL, NULL, NULL)`,
+  ).run(crypto.randomUUID(), ip);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Groups (Phase 2, commit J): memberships are stored by device UUID — the
+// permanent identity — while the public surface (routes, API, UI) keeps
+// speaking IPv4, which GroupRepo resolves at the boundary. A membership for
+// an IP with no device row creates a never-scanned placeholder, matching the
+// importer's "operator-declared data is never dropped" rule.
 // ---------------------------------------------------------------------------
 
 export class GroupRepo {
@@ -239,7 +363,7 @@ export class GroupRepo {
       name: string;
     }>;
     const members = this.db
-      .query("SELECT group_id, ip FROM device_group_members ORDER BY added_at")
+      .query("SELECT m.group_id, d.ip FROM device_group_members m JOIN devices d ON d.id = m.device_id ORDER BY m.added_at")
       .all() as Array<{ group_id: string; ip: string }>;
     const byGroup = new Map<string, string[]>();
     for (const member of members) {
@@ -263,17 +387,24 @@ export class GroupRepo {
     return this.db.query("SELECT 1 FROM device_groups WHERE id = ?").get(id) !== null;
   }
 
-  /** Additive-only: re-adding an existing member is not an error, just a no-op. */
+  /**
+   * Additive-only: re-adding an existing member is not an error, just a
+   * no-op. Stores the device UUID; the IP is resolved here so callers keep
+   * speaking the natural key.
+   */
   addMember(groupId: string, ip: string): boolean {
+    ensurePlaceholderDevice(this.db, ip);
+    const device = this.db.query("SELECT id FROM devices WHERE ip = ?").get(ip) as { id: string } | undefined;
+    if (!device) return false; // unreachable: ensurePlaceholderDevice guarantees a row
     const result = this.db
-      .query("INSERT OR IGNORE INTO device_group_members (group_id, ip, added_at) VALUES (?, ?, ?)")
-      .run(groupId, ip, nowIso());
+      .query("INSERT OR IGNORE INTO device_group_members (group_id, device_id, added_at) VALUES (?, ?, ?)")
+      .run(groupId, device.id, nowIso());
     return result.changes > 0;
   }
 
   removeMember(groupId: string, ip: string): boolean {
     return this.db
-      .query("DELETE FROM device_group_members WHERE group_id = ? AND ip = ?")
+      .query("DELETE FROM device_group_members WHERE group_id = ? AND device_id = (SELECT id FROM devices WHERE ip = ?)")
       .run(groupId, ip).changes > 0;
   }
 }

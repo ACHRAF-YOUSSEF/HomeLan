@@ -157,20 +157,11 @@ function importInventory(db: Database, path: string, ledger: ImportLedger, repor
   const groups = new GroupRepo(db);
   const devices = new DeviceRepo(db);
 
-  // Groups: upsert by id; members added additively (never removed by absence).
-  for (const group of file.groups ?? []) {
-    if (!group || typeof group.id !== "string" || typeof group.name !== "string") continue;
-    if (!groups.hasGroup(group.id)) {
-      groups.createGroup(group.id, group.name);
-      report.groups++;
-    }
-    for (const ip of Array.isArray(group.memberIps) ? group.memberIps : []) {
-      if (typeof ip === "string" && ip.trim() !== "") groups.addMember(group.id, ip.trim());
-    }
-  }
-
-  // Overlays: merge into existing device rows; unknown IPs become placeholder
-  // devices so admin metadata is never silently dropped.
+  // Overlays first: merge into existing device rows; unknown IPs become placeholder
+  // devices so admin metadata is never silently dropped. Groups run second so
+  // their memberships attach to these rows — addMember would create a
+  // placeholder of its own, but overlay-first keeps placeholder accounting
+  // in one place and lets overlays decorate group-member rows.
   const existingIps = new Set(devices.all().map((device) => device.ip));
   for (const [ip, overlay] of Object.entries(file.overlays ?? {})) {
     if (!overlay || typeof overlay !== "object") continue;
@@ -203,6 +194,18 @@ function importInventory(db: Database, path: string, ledger: ImportLedger, repor
       report.placeholderDevices++;
     }
     report.overlays++;
+  }
+
+  // Groups: upsert by id; members added additively (never removed by absence).
+  for (const group of file.groups ?? []) {
+    if (!group || typeof group.id !== "string" || typeof group.name !== "string") continue;
+    if (!groups.hasGroup(group.id)) {
+      groups.createGroup(group.id, group.name);
+      report.groups++;
+    }
+    for (const ip of Array.isArray(group.memberIps) ? group.memberIps : []) {
+      if (typeof ip === "string" && ip.trim() !== "") groups.addMember(group.id, ip.trim());
+    }
   }
 
   ledger.set("inventory.json", hash);
