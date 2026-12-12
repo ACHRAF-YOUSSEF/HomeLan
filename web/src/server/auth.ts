@@ -1,20 +1,17 @@
-import type { LoginResponse } from "../shared/types";
+import type { AuditSink } from "../services/audit-log";
+import type { SessionRepo, UserRepo } from "../db/repos";
+import type { LoginResponse, UserRole } from "../shared/types";
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 h, plenty for a local admin session
 const LOGIN_WINDOW_MS = 60_000;
 const MAX_LOGIN_FAILURES_PER_WINDOW = 5;
 
-/** Constant-time byte comparison to avoid leaking password shape via timing. */
-function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-async function sha256(text: string): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return new Uint8Array(digest);
+/** A validated bearer token, joined with its owning user row. */
+export interface AuthSession {
+  userId: string;
+  username: string;
+  role: UserRole;
+  expiresAtMs: number;
 }
 
 interface LoginAttemptWindow {
@@ -22,25 +19,67 @@ interface LoginAttemptWindow {
   windowStartMs: number;
 }
 
+function asRole(value: string): UserRole | null {
+  return value === "admin" || value === "operator" || value === "viewer" ? value : null;
+}
+
 /**
- * In-memory bearer-token auth for administrative operations.
+ * Token hashing. Session rows store only this SHA-256 digest, so a database
+ * dump never hands an attacker a working session. Bun.CryptoHasher keeps it
+ * synchronous, which lets validate() stay sync on the request path.
+ */
+function tokenHash(token: string): string {
+  return new Bun.CryptoHasher("sha256").update(token).digest("hex");
+}
+
+/**
+ * Database-backed auth for administrative operations.
  *
- * Tokens are random 32-byte hex strings stored server-side only; the client
- * keeps one in localStorage and sends it as `Authorization: Bearer <token>`.
- * Because tokens live in a header (not a cookie), this API is not vulnerable
- * to cross-site request forgery by default.
+ * - Passwords are argon2id hashes (Bun.password) in the users table; the
+ *   initial admin is bootstrapped from PORTWATCH_ADMIN_PASSWORD exactly once,
+ *   after which the database is authoritative and the env var is ignored.
+ * - Sessions are persistent: the raw bearer token is never stored, only its
+ *   SHA-256 hash, so tokens survive a restart and a DB dump stays useless.
+ * - Because tokens live in a header (not a cookie), this API is not
+ *   vulnerable to cross-site request forgery by default.
  */
 export class AuthService {
-  private readonly sessions = new Map<string, number>(); // token -> expiresAtMs
   private readonly loginWindows = new Map<string, LoginAttemptWindow>();
-  private readonly expectedHash: Promise<Uint8Array>;
+  /**
+   * Unknown usernames still pay one argon2id verification against this
+   * precomputed hash, so response timing does not reveal which accounts exist.
+   */
+  private readonly timingEqualizer: Promise<string>;
 
-  constructor(private readonly password: string) {
-    this.expectedHash = sha256(password);
+  constructor(
+    private readonly users: UserRepo,
+    private readonly sessions: SessionRepo,
+    private readonly audit: AuditSink,
+  ) {
+    this.timingEqualizer = Bun.password.hash("portwatch-timing-equalizer", { algorithm: "argon2id" });
+  }
+
+  /**
+   * Creates the initial admin account when the users table is empty. The
+   * supplied password only seeds first boot — it is hashed and stored, and
+   * later calls are no-ops so a changed env var can never silently alter
+   * an existing account.
+   */
+  async bootstrapAdmin(password: string, generated: boolean): Promise<boolean> {
+    if (this.users.count() > 0) return false;
+    const hash = await Bun.password.hash(password, { algorithm: "argon2id" });
+    const user = this.users.create("admin", hash, "admin");
+    this.audit.append({
+      actor: user.username,
+      action: "admin_bootstrap",
+      detail: `initial admin account created (${generated ? "generated password" : "password from environment"})`,
+      result: "ok",
+    });
+    return true;
   }
 
   /** Attempts a login; returns a session token or null when credentials fail. */
-  async login(clientKey: string, password: string): Promise<LoginResponse | null> {
+  async login(clientKey: string, username: string, password: string): Promise<LoginResponse | null> {
     const now = Date.now();
 
     // Simple per-client rate limit against brute force over localhost LAN.
@@ -51,13 +90,24 @@ export class AuthService {
       this.loginWindows.set(clientKey, { failures: 0, windowStartMs: now });
     }
 
-    const supplied = await sha256(password);
-    const expected = await this.expectedHash;
-    if (!timingSafeEqual(supplied, expected)) {
+    const user = this.users.findByUsername(username);
+    let ok: boolean;
+    if (user) {
+        ok = await Bun.password.verify(password, user.password_hash);
+    } else {
+        // burn an equivalent argon2id verification before failing, so unknown
+        // usernames are indistinguishable by timing from wrong passwords
+        await Bun.password.verify(password, await this.timingEqualizer);
+        ok = false;
+    }
+    if (!ok || !user) {
       const w = this.loginWindows.get(clientKey)!;
       w.failures++;
       return null;
     }
+
+    const role = asRole(user.role);
+    if (!role) return null; // the schema CHECK should make this unreachable; fail closed
 
     this.loginWindows.delete(clientKey);
 
@@ -65,30 +115,30 @@ export class AuthService {
       b.toString(16).padStart(2, "0"),
     ).join("");
     const expiresAtMs = now + SESSION_TTL_MS;
-    this.sessions.set(token, expiresAtMs);
-    this.pruneExpired(now);
+    this.sessions.create(tokenHash(token), user.id, expiresAtMs);
+    this.sessions.pruneExpired(now);
 
-    return { token, expiresAtMs };
+    this.audit.append({ actor: user.username, action: "login", detail: "session started", result: "ok" });
+
+    return { token, expiresAtMs, username: user.username, role };
   }
 
-  validate(token: string | undefined | null): boolean {
-    if (!token) return false;
-    const expiresAt = this.sessions.get(token);
-    if (expiresAt === undefined) return false;
-    if (Date.now() > expiresAt) {
-      this.sessions.delete(token);
-      return false;
-    }
-    return true;
+  /** Validates a bearer token against persistent sessions; null when invalid or expired. */
+  validate(token: string | undefined | null): AuthSession | null {
+    if (!token) return null;
+    const resolved = this.sessions.resolve(tokenHash(token));
+    if (!resolved) return null;
+    const role = asRole(resolved.role);
+    if (!role) return null; // fail closed on an unexpected role value
+    return {
+      userId: resolved.userId,
+      username: resolved.username,
+      role,
+      expiresAtMs: resolved.expiresAtMs,
+    };
   }
 
   revoke(token: string): void {
-    this.sessions.delete(token);
-  }
-
-  private pruneExpired(now: number): void {
-    for (const [token, expiresAt] of this.sessions) {
-      if (expiresAt <= now) this.sessions.delete(token);
-    }
+    this.sessions.revoke(tokenHash(token));
   }
 }

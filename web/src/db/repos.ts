@@ -445,6 +445,31 @@ export class SessionRepo {
     return true;
   }
 
+  /**
+   * Resolves a token hash to its session owner (for RBAC-aware auth).
+   * Expired sessions are removed lazily, same as isValid.
+   */
+  resolve(
+    tokenHash: string,
+    now: number = Date.now(),
+  ): { userId: string; username: string; role: string; expiresAtMs: number } | null {
+    const row = this.db
+      .query(
+        `SELECT s.expires_at AS expires_at, u.id AS user_id, u.username AS username, u.role AS role
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ?`,
+      )
+      .get(tokenHash) as
+      | { expires_at: number; user_id: string; username: string; role: string }
+      | null;
+    if (!row) return null;
+    if (row.expires_at <= now) {
+      this.revoke(tokenHash);
+      return null;
+    }
+    return { userId: row.user_id, username: row.username, role: row.role, expiresAtMs: row.expires_at };
+  }
+
   revoke(tokenHash: string): void {
     this.db.query("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
   }

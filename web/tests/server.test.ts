@@ -2,26 +2,35 @@ import { openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { openDatabase } from "../src/db/index";
+import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../src/db/migrations";
+import { UserRepo } from "../src/db/repos";
 
 /**
- * End-to-end check against the real server process on an ephemeral port.
- * The suite deliberately stays state-free: it only performs reads and logins
- * (auth is in-memory, so nothing lands in web/data).
+ * End-to-end checks against real server processes on ephemeral ports.
+ *
+ * Two instances run here:
+ *  - the main suite boots on a *fresh* data dir to exercise first-run
+ *    bootstrap (env password seeds the admin account) and the happy-path API;
+ *  - the RBAC suite seeds admin/operator/viewer users directly, then proves
+ *    role gating, env-password-ignoring, and that sessions survive a restart.
+ * Both keep their state under tmpdir so the repo's data/ is never touched.
  */
 
 const ADMIN_PASSWORD = "test-admin-secret";
 const port = 30_000 + Math.floor(Math.random() * 20_000);
 const base = `http://127.0.0.1:${port}`;
+const dataDir = join(tmpdir(), `pw-data-${port}`);
 
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 let stdoutFile: string;
 let token: string | null = null;
 
-async function waitUntilHealthy(timeoutMs: number): Promise<boolean> {
+async function waitUntilHealthy(baseUrl: string, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
         try {
-            const response = await fetch(`${base}/api/health`);
+            const response = await fetch(`${baseUrl}/api/health`);
             if (response.ok) return true;
         } catch { /* not up yet */ }
         await new Promise((resolve_) => setTimeout(resolve_, 150));
@@ -29,16 +38,24 @@ async function waitUntilHealthy(timeoutMs: number): Promise<boolean> {
     return false;
 }
 
-beforeAll(async () => {
-    stdoutFile = join(tmpdir(), `pw-server-${port}.log`);
-    const fd = openSync(stdoutFile, "w");
-    proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "server", "main.ts")], {
-        env: { ...process.env, PORT: String(port), PORTWATCH_ADMIN_PASSWORD: ADMIN_PASSWORD, PORTWATCH_HISTORY: join(tmpdir(), `pw-history-${port}.json`), PORTWATCH_DATA_DIR: join(tmpdir(), `pw-data-${port}`) },
+function spawnServer(onPort: number, onDataDir: string, env: Record<string, string>): { proc: ReturnType<typeof Bun.spawn>; logFile: string } {
+    const logFile = join(tmpdir(), `pw-server-${onPort}-${Date.now()}.log`);
+    const fd = openSync(logFile, "w");
+    const spawned = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "server", "main.ts")], {
+        env: { ...process.env, PORT: String(onPort), PORTWATCH_DATA_DIR: onDataDir, PORTWATCH_HISTORY: join(tmpdir(), `pw-history-${onPort}.json`), ...env },
         stdout: fd,
         stderr: fd,
     });
+    return { proc: spawned, logFile };
+}
 
-    const healthy = await waitUntilHealthy(15_000);
+beforeAll(async () => {
+    rmSync(dataDir, { recursive: true, force: true }); // previous runs must not leak state in
+    const spawned = spawnServer(port, dataDir, { PORTWATCH_ADMIN_PASSWORD: ADMIN_PASSWORD });
+    proc = spawned.proc;
+    stdoutFile = spawned.logFile;
+
+    const healthy = await waitUntilHealthy(base, 15_000);
     if (!healthy) {
         const log = readFileSync(stdoutFile, "utf8");
         throw new Error(`server never became healthy on port ${port}; startup log:\n${log}`);
@@ -48,6 +65,7 @@ beforeAll(async () => {
 afterAll(() => {
     proc?.kill("SIGTERM"); // main.ts traps SIGTERM for a graceful stop
     rmSync(stdoutFile, { force: true });
+    rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe("HTTP surface", () => {
@@ -69,12 +87,20 @@ describe("HTTP surface", () => {
         expect(response.status).toBe(401);
     });
 
+    test("login rejects an unknown username with 401", async () => {
+        const response = await fetch(`${base}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "nobody", password: ADMIN_PASSWORD }) });
+        expect(response.status).toBe(401);
+    });
+
     test("login with the configured password issues a bearer token", async () => {
+        // Omitted username keeps the original single-password flow: it targets admin.
         const response = await fetch(`${base}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: ADMIN_PASSWORD }) });
         expect(response.status).toBe(200);
-        const session = await response.json() as { token: string; expiresAtMs: number };
+        const session = await response.json() as { token: string; expiresAtMs: number; username: string; role: string };
         expect(session.token).toBeTruthy();
         expect(session.expiresAtMs).toBeGreaterThan(Date.now());
+        expect(session.username).toBe("admin");
+        expect(session.role).toBe("admin");
         token = session.token;
     });
 
@@ -85,8 +111,9 @@ describe("HTTP surface", () => {
         expect(Array.isArray(devices.devices)).toBe(true);
         expect(Array.isArray(devices.groups)).toBe(true);
 
-        const check = await (await fetch(`${base}/api/auth/check`, { headers })).json() as { authenticated: boolean };
+        const check = await (await fetch(`${base}/api/auth/check`, { headers })).json() as { authenticated: boolean; username: string | null };
         expect(check.authenticated).toBe(true);
+        expect(check.username).toBe("admin");
 
         const router = await (await fetch(`${base}/api/router`, { headers })).json() as { configured: boolean };
         expect(router.configured).toBe(false); // test env has no stored router config
@@ -184,4 +211,136 @@ describe("HTTP surface", () => {
         const deepLink = await fetch(`${base}/devices`); // client-side route, not a file
         expect(deepLink.status).toBe(200);
     });
+});
+
+// ---------------------------------------------------------------------------
+// RBAC + persistent sessions: a second instance with pre-seeded users.
+// ---------------------------------------------------------------------------
+
+const RBAC_ADMIN_PASSWORD = "rbac-admin-secret";
+const RBAC_OPERATOR_PASSWORD = "rbac-operator-secret";
+const RBAC_VIEWER_PASSWORD = "rbac-viewer-secret";
+const ENV_PASSWORD_IGNORED = "env-password-that-must-be-ignored";
+const rbacPort = 41_000 + Math.floor(Math.random() * 9_000);
+const rbacRestartPort = rbacPort + 1;
+const rbacDataDir = join(tmpdir(), `pw-rbac-${rbacPort}`);
+const rbacBase = `http://127.0.0.1:${rbacPort}`;
+
+let rbacProc: ReturnType<typeof Bun.spawn> | null = null;
+let rbacLog: string;
+let adminToken = "";
+let operatorToken = "";
+let viewerToken = "";
+
+beforeAll(async () => {
+    rmSync(rbacDataDir, { recursive: true, force: true });
+
+    // Seed the users table directly — no user-management API exists yet.
+    const db = openDatabase(join(rbacDataDir, "portwatch.db"));
+    runMigrations(db, BUNDLED_MIGRATIONS_DIR);
+    const users = new UserRepo(db);
+    users.create("admin", await Bun.password.hash(RBAC_ADMIN_PASSWORD, { algorithm: "argon2id" }), "admin");
+    users.create("operator", await Bun.password.hash(RBAC_OPERATOR_PASSWORD, { algorithm: "argon2id" }), "operator");
+    users.create("viewer", await Bun.password.hash(RBAC_VIEWER_PASSWORD, { algorithm: "argon2id" }), "viewer");
+    db.close();
+
+    const spawned = spawnServer(rbacPort, rbacDataDir, { PORTWATCH_ADMIN_PASSWORD: ENV_PASSWORD_IGNORED });
+    rbacProc = spawned.proc;
+    rbacLog = spawned.logFile;
+
+    const healthy = await waitUntilHealthy(rbacBase, 15_000);
+    if (!healthy) {
+        const log = readFileSync(rbacLog, "utf8");
+        throw new Error(`RBAC server never became healthy on port ${rbacPort}; startup log:\n${log}`);
+    }
+
+    const login = async (username: string, password: string): Promise<string> => {
+        const response = await fetch(`${rbacBase}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { token: string }).token;
+    };
+    adminToken = await login("admin", RBAC_ADMIN_PASSWORD);
+    operatorToken = await login("operator", RBAC_OPERATOR_PASSWORD);
+    viewerToken = await login("viewer", RBAC_VIEWER_PASSWORD);
+}, 20_000);
+
+afterAll(() => {
+    rbacProc?.kill("SIGTERM");
+    rmSync(rbacLog, { force: true });
+    rmSync(rbacDataDir, { recursive: true, force: true });
+});
+
+describe("RBAC", () => {
+    test("an existing user table ignores PORTWATCH_ADMIN_PASSWORD", async () => {
+        // The env var seeded nothing (users existed); it must not work as a password.
+        const response = await fetch(`${rbacBase}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: ENV_PASSWORD_IGNORED }) });
+        expect(response.status).toBe(401);
+    });
+
+    test("viewer may read but not mutate", async () => {
+        const headers = { Authorization: `Bearer ${viewerToken}`, "Content-Type": "application/json" };
+
+        const devices = await fetch(`${rbacBase}/api/devices`, { headers });
+        expect(devices.status).toBe(200);
+
+        const createGroup = await fetch(`${rbacBase}/api/groups`, { method: "POST", headers, body: JSON.stringify({ name: "Nope" }) });
+        expect(createGroup.status).toBe(403);
+        expect(((await createGroup.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+
+        const block = await fetch(`${rbacBase}/api/control/block`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", confirm: true }) });
+        expect(block.status).toBe(403);
+    });
+
+    test("operator may run operational writes but not configure the router", async () => {
+        const headers = { Authorization: `Bearer ${operatorToken}`, "Content-Type": "application/json" };
+
+        const createGroup = await fetch(`${rbacBase}/api/groups`, { method: "POST", headers, body: JSON.stringify({ name: "Ops Group" }) });
+        expect(createGroup.status).toBe(201);
+        const group = await createGroup.json() as { id: string };
+
+        // Clean up so the suite stays tidy.
+        const del = await fetch(`${rbacBase}/api/groups/${group.id}`, { method: "DELETE", headers });
+        expect(del.status).toBe(200);
+
+        const save = await fetch(`${rbacBase}/api/router`, { method: "PUT", headers, body: JSON.stringify({ provider: "openwrt", baseUrl: "http://127.0.0.1:39998", username: "root", enableFirewallControl: false }) });
+        expect(save.status).toBe(403);
+        expect(((await save.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+    });
+
+    test("admin passes the router role gate (invalid config still rejected as 400)", async () => {
+        const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+        // An invalid provider proves the role gate let the request through
+        // without writing any router configuration.
+        const save = await fetch(`${rbacBase}/api/router`, { method: "PUT", headers, body: JSON.stringify({ provider: "not-a-provider", baseUrl: "http://127.0.0.1:39997", username: "admin", enableFirewallControl: false }) });
+        expect(save.status).toBe(400);
+
+        const status = await fetch(`${rbacBase}/api/router`, { headers });
+        expect(((await status.json()) as { configured: boolean }).configured).toBe(false);
+    });
+});
+
+describe("persistent sessions", () => {
+    test("tokens survive a server restart", async () => {
+        // Graceful stop (main.ts traps SIGTERM), then a fresh process over the
+        // same database on a new port.
+        rbacProc?.kill("SIGTERM");
+        await rbacProc!.exited;
+        rbacProc = null;
+
+        const spawned = spawnServer(rbacRestartPort, rbacDataDir, { PORTWATCH_ADMIN_PASSWORD: ENV_PASSWORD_IGNORED });
+        rbacProc = spawned.proc;
+        rbacLog = spawned.logFile;
+
+        const restarted = await waitUntilHealthy(`http://127.0.0.1:${rbacRestartPort}`, 15_000);
+        expect(restarted).toBe(true);
+
+        const headers = { Authorization: `Bearer ${adminToken}` };
+        const check = await (await fetch(`http://127.0.0.1:${rbacRestartPort}/api/auth/check`, { headers })).json() as { authenticated: boolean; username: string | null };
+        expect(check.authenticated).toBe(true);
+        expect(check.username).toBe("admin");
+
+        const devices = await fetch(`http://127.0.0.1:${rbacRestartPort}/api/devices`, { headers });
+        expect(devices.status).toBe(200);
+    }, 30_000);
 });

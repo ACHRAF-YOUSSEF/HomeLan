@@ -1,5 +1,6 @@
 import type { DeviceCategory } from "../../shared/types";
 import type { AppContext } from "./context";
+import { actorOf } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody, requireIpParam } from "./http";
 
 const CATEGORIES: ReadonlySet<string> = new Set(["computer", "smartphone", "tablet", "printer", "iot", "router", "unknown"]);
@@ -51,7 +52,7 @@ export async function handleDevicePatch(ip: string, request: Request, ctx: AppCo
     ctx.store.setOverlay(address, patch);
 
     const entry = ctx.audit.append({
-        actor: "dashboard",
+        actor: actorOf(ctx),
         action: `device_update ${address}`,
         target: { ip: address, name: record.name ?? undefined },
         detail: `fields updated: ${changes.join(", ")}`,
@@ -70,7 +71,7 @@ export async function handleGroupCreate(request: Request, ctx: AppContext): Prom
     if (!name) badRequest("group name is required");
     if (name.length > 48) badRequest("group name too long (max 48 characters)");
     const group = ctx.groups.createGroup(crypto.randomUUID(), name);
-    const entry = ctx.audit.append({ actor: "dashboard", action: "group_create", detail: `created '${group.name}'`, result: "ok" });
+    const entry = ctx.audit.append({ actor: actorOf(ctx), action: "group_create", detail: `created '${group.name}'`, result: "ok" });
     ctx.hub.broadcast("audit", entry);
     return jsonResponse(group, 201);
 }
@@ -78,7 +79,7 @@ export async function handleGroupCreate(request: Request, ctx: AppContext): Prom
 /** DELETE /api/groups/:id — remove a group. */
 export function handleGroupDelete(id: string, ctx: AppContext): Response {
     if (!ctx.groups.removeGroup(id)) throw new HttpError(404, "not_found", `no group with id ${id}`);
-    const entry = ctx.audit.append({ actor: "dashboard", action: "group_delete", detail: `removed group ${id}`, result: "ok" });
+    const entry = ctx.audit.append({ actor: actorOf(ctx), action: "group_delete", detail: `removed group ${id}`, result: "ok" });
     ctx.hub.broadcast("audit", entry);
     return jsonResponse({ ok: true });
 }

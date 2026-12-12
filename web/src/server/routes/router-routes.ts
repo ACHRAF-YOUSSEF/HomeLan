@@ -1,5 +1,6 @@
 import type { RouterConfig } from "../../shared/types";
 import type { AppContext } from "./context";
+import { actorOf } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody } from "./http";
 
 const PROVIDERS = new Set(["openwrt", "tplink"]);
@@ -41,7 +42,7 @@ export async function handleRouterSave(request: Request, ctx: AppContext): Promi
     ctx.routerManager.saveConfig(config);
 
     const entry = ctx.audit.append({
-        actor: "dashboard",
+        actor: actorOf(ctx),
         action: "router_config_save",
         detail: `provider=${config.provider} baseUrl=${baseUrl} firewallControl=${config.enableFirewallControl}`,
         result: "ok",
@@ -61,7 +62,7 @@ export async function handleRouterTest(ctx: AppContext): Promise<Response> {
 /** DELETE /api/router — remove stored configuration. */
 export function handleRouterClear(ctx: AppContext): Response {
     ctx.routerManager.clearConfig();
-    const entry = ctx.audit.append({ actor: "dashboard", action: "router_config_clear", detail: "stored router configuration removed", result: "ok" });
+    const entry = ctx.audit.append({ actor: actorOf(ctx), action: "router_config_clear", detail: "stored router configuration removed", result: "ok" });
     ctx.hub.broadcast("audit", entry);
     return jsonResponse(ctx.routerManager.status());
 }
@@ -87,7 +88,7 @@ export async function handleRouterDiagnostics(request: Request, ctx: AppContext)
 
     // Audit the run WITHOUT any credential material — outcome counts only.
     const entry = ctx.audit.append({
-        actor: "dashboard",
+        actor: actorOf(ctx),
         action: "router_diagnostics",
         detail: `provider=${report.providerId} authAttempted=${Boolean(password)} verified=${report.summary.verified} needsTesting=${report.summary.needsTesting} unsupported=${report.summary.unsupported} errors=${report.summary.errors}`,
         result: "ok",
@@ -106,7 +107,7 @@ export async function handleRouterSyncClients(ctx: AppContext): Promise<Response
     const merged = ctx.store.mergeRouterClients(clients);
 
     const entry = ctx.audit.append({
-        actor: "dashboard",
+        actor: actorOf(ctx),
         action: "router_client_sync",
         detail: `source=router added=${merged.added} enriched=${merged.enriched} totalSeen=${clients.length}`,
         result: "ok",

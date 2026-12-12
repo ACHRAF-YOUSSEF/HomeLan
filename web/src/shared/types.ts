@@ -290,9 +290,14 @@ export interface AuditEntry {
   error?: string | null;
 }
 
+/** Roles gate what an authenticated caller may do (see routes/context.ts). */
+export type UserRole = "admin" | "operator" | "viewer";
+
 export interface LoginResponse {
   token: string;
   expiresAtMs: number;
+  username: string;
+  role: UserRole;
 }
 
 export interface ControlEventPayload {
@@ -315,6 +320,7 @@ export type ServerEvent =
 export type ApiErrorCode =
   | "bad_request"
   | "unauthorized"
+  | "forbidden"
   // Router-side credential gap (e.g. TP-Link needs its admin password).
   // Distinct from "unauthorized" so clients never mistake it for a
   // dashboard session expiry and sign the operator out.

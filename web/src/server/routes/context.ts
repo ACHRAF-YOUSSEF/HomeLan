@@ -7,8 +7,9 @@ import type { RouterManager } from "../../services/router-manager";
 import type { RustCli } from "../../services/rust-cli";
 import type { ScheduleStore } from "../../services/scheduler";
 import type { WatchManager } from "../../services/watch-manager";
-import type { AuthService } from "../auth";
+import type { AuthSession, AuthService } from "../auth";
 import type { EventHub } from "../sse";
+import type { UserRole } from "../../shared/types";
 import type { GroupRepo, ScanRepo } from "../../db/repos";
 
 /** Everything a route handler may touch; built once in main.ts. */
@@ -23,6 +24,8 @@ export interface AppContext {
     audit: AuditSink;
     hub: EventHub;
     auth: AuthService;
+    /** The authenticated caller for this request; null on public routes. */
+    session: AuthSession | null;
     watch: WatchManager;
     routerManager: RouterManager;
     control: ControlService;
@@ -41,9 +44,32 @@ export function clientKey(request: Request): string {
     return request.headers.get("X-Forwarded-For")?.split(",")[0].trim() || "localhost";
 }
 
-/** Throws 401 unless the request carries a valid bearer token. */
-export function requireAuth(ctx: AppContext, request: Request): void {
-    if (!ctx.auth.validate(bearerToken(request))) {
+/** Throws 401 unless the request carries a valid bearer token; returns the session. */
+export function requireAuth(ctx: AppContext, request: Request): AuthSession {
+    const session = ctx.auth.validate(bearerToken(request));
+    if (!session) {
         throw new HttpError(401, "unauthorized", "authentication required");
     }
+    return session;
+}
+
+const ROLE_RANK: Record<UserRole, number> = { viewer: 1, operator: 2, admin: 3 };
+
+/** Throws 403 unless the session's role meets the route's minimum. */
+export function requireRole(session: AuthSession | null, min: UserRole): void {
+    if (!session) {
+        throw new HttpError(401, "unauthorized", "authentication required");
+    }
+    if (ROLE_RANK[session.role] < ROLE_RANK[min]) {
+        throw new HttpError(403, "forbidden", `this action requires the '${min}' role or higher`);
+    }
+}
+
+/**
+ * Username for audit entries. Request handlers always have a session; the
+ * fallback covers non-request contexts (the schedule executor audits as
+ * "scheduler" through its own call path, this is just belt-and-braces).
+ */
+export function actorOf(ctx: AppContext): string {
+    return ctx.session?.username ?? "system";
 }

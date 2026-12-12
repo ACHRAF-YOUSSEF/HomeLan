@@ -6,16 +6,16 @@ import { EventHub } from "./sse";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AuditRepo, DeviceRepo, GroupRepo, ScanRepo } from "../db/repos";
+import { AuditRepo, DeviceRepo, GroupRepo, ScanRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { RustCli } from "../services/rust-cli";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
-import type { ScheduledAction } from "../shared/types";
+import type { ScheduledAction, UserRole } from "../shared/types";
 import type { AppContext } from "./routes/context";
-import { requireAuth } from "./routes/context";
+import { bearerToken, requireAuth, requireRole } from "./routes/context";
 import { HttpError, toErrorResponse } from "./routes/http";
 import * as system from "./routes/system-routes";
 import * as scan from "./routes/scan-routes";
@@ -45,7 +45,7 @@ function openAuthoritativeStore(dataDir: string): Database {
     return db;
 }
 
-function buildContext(): AppContext {
+async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean }> {
     const config = loadConfig();
 
     const db = openAuthoritativeStore(config.dataDir);
@@ -54,8 +54,13 @@ function buildContext(): AppContext {
     const scans = new ScanRepo(db);
     const cli = new RustCli(config.rustBin);
     const hub = new EventHub();
-    const auth = new AuthService(config.adminPassword);
     const audit = new AuditRepo(db);
+
+    // Auth is database-backed: argon2id user hashes, persistent hashed
+    // sessions. PORTWATCH_ADMIN_PASSWORD only seeds the very first boot;
+    // afterwards the users table is authoritative and the env var is ignored.
+    const auth = new AuthService(new UserRepo(db), new SessionRepo(db), audit);
+    const bootstrapped = await auth.bootstrapAdmin(config.adminPassword, config.adminPasswordGenerated);
 
     const watch = new WatchManager({
         cli,
@@ -84,7 +89,10 @@ function buildContext(): AppContext {
         getGatewayIp: () => lastGatewayIp,
     });
 
-    return { config, cli, store, groups, scans, audit, hub, auth, watch, routerManager, control, schedules };
+    return {
+        ctx: { config, cli, store, groups, scans, audit, hub, auth, session: null, watch, routerManager, control, schedules },
+        bootstrapped,
+    };
 }
 
 // Gateway IP is refreshed on every info/discover call so it can never be blocked.
@@ -98,6 +106,23 @@ async function refreshGateway(ctx: AppContext): Promise<void> {
     }
 }
 
+/**
+ * Minimum role for an authenticated route. Reads are viewer-level;
+ * operational writes (scanning, device/group edits, internet control,
+ * schedules) need operator; anything touching router credentials or
+ * account management needs admin.
+ */
+function minRoleFor(method: string, segments: string[]): UserRole {
+    const resource = segments[1];
+    if (method === "GET") return "viewer";
+    if (resource === "logout") return "viewer"; // anyone may end their own session
+    if (resource === "discover" || resource === "ports") return "operator";
+    if (resource === "watch" && method === "POST") return "operator";
+    if (resource === "devices" && method === "PATCH") return "operator";
+    if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
+    return "admin"; // router configuration & credentials, future user management
+}
+
 async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
     const url = new URL(request.url);
     const segments = url.pathname.split("/").filter(Boolean); // ["api", ...]
@@ -108,93 +133,99 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
     if (method === "GET" && segments[1] === "health") return system.handleHealth(ctx);
     if (method === "GET" && segments[1] === "events") {
         // EventSource cannot set headers; the token arrives in the query string.
-        return system.handleEvents(request, ctx);
+        const session = ctx.auth.validate(url.searchParams.get("token"));
+        if (!session) {
+            throw new HttpError(401, "unauthorized", "missing or invalid token");
+        }
+        return system.handleEvents({ ...ctx, session });
     }
     if (method === "GET" && segments[1] === "auth" && segments[2] === "check") {
         // Validity probe: must answer `{authenticated:false}` for revoked/expired
         // tokens instead of 401ing, so clients can distinguish session state.
-        return system.handleAuthCheck(request, ctx);
+        return system.handleAuthCheck(ctx.auth.validate(bearerToken(request)));
     }
 
     // --- authenticated endpoints -------------------------------------------
-    requireAuth(ctx, request);
+    const session = requireAuth(ctx, request);
+    requireRole(session, minRoleFor(method, segments));
+    const scoped: AppContext = { ...ctx, session }; // handlers audit as this caller
 
     const [, resource] = segments; // segments[0] === "api"
     switch (resource) {
         case "logout":
-            if (method === "POST") return system.handleLogout(request, ctx);
+            if (method === "POST") return system.handleLogout(request, scoped);
             break;
         case "info":
             if (method === "GET") {
                 void refreshGateway(ctx); // fire-and-forget: keep gateway protection fresh
-                return scan.handleInfo(ctx);
+                return scan.handleInfo(scoped);
             }
             break;
         case "discover":
-            if (method === "POST") return scan.handleDiscover(request, ctx);
+            if (method === "POST") return scan.handleDiscover(request, scoped);
             break;
         case "ports":
-            if (method === "POST") return scan.handlePorts(request, ctx);
+            if (method === "POST") return scan.handlePorts(request, scoped);
             break;
         case "history":
-            if (method === "GET") return scan.handleHistory(request, ctx);
+            if (method === "GET") return scan.handleHistory(request, scoped);
             break;
         case "watch": {
             const action = segments[2];
-            if (method === "GET" && !action) return scan.handleWatchStatus(ctx);
+            if (method === "GET" && !action) return scan.handleWatchStatus(scoped);
             if (method === "POST" && action && ["start", "pause", "resume", "stop"].includes(action)) {
-                return scan.handleWatchAction(action, request, ctx);
+                return scan.handleWatchAction(action, request, scoped);
             }
             break;
         }
         case "devices": {
             const ip = segments[2];
-            if (method === "GET" && !ip) return devices.handleDeviceList(ctx);
+            if (method === "GET" && !ip) return devices.handleDeviceList(scoped);
             if (ip) {
-                if (method === "GET") return devices.handleDeviceGet(ip, ctx);
-                if (method === "PATCH") return devices.handleDevicePatch(ip, request, ctx);
+                if (method === "GET") return devices.handleDeviceGet(ip, scoped);
+                if (method === "PATCH") return devices.handleDevicePatch(ip, request, scoped);
             }
             break;
         }
         case "groups": {
             const id = segments[2];
-            if (method === "POST" && !id) return devices.handleGroupCreate(request, ctx);
+            if (method === "POST" && !id) return devices.handleGroupCreate(request, scoped);
             if (id) {
-                if (method === "DELETE" && segments[3] !== "members") return devices.handleGroupDelete(id, ctx);
-                if (method === "POST" && segments[3] === "members") return devices.handleGroupAddMember(id, request, ctx);
-                if (method === "DELETE" && segments[3] === "members") return devices.handleGroupRemoveMember(id, request, ctx);
+                if (method === "DELETE" && segments[3] !== "members") return devices.handleGroupDelete(id, scoped);
+                if (method === "POST" && segments[3] === "members") return devices.handleGroupAddMember(id, request, scoped);
+                if (method === "DELETE" && segments[3] === "members") return devices.handleGroupRemoveMember(id, request, scoped);
             }
             break;
         }
         case "router": {
             const sub = segments[2];
-            if (method === "GET" && !sub) return router.handleRouterStatus(ctx);
-            if (method === "PUT" && !sub) return router.handleRouterSave(request, ctx);
-            if (method === "DELETE" && !sub) return router.handleRouterClear(ctx);
-            if (method === "POST" && sub === "test") return router.handleRouterTest(ctx);
-            if (method === "GET" && sub === "clients") return router.handleRouterClients(ctx);
-            if (method === "POST" && sub === "diagnostics") return router.handleRouterDiagnostics(request, ctx);
-            if (method === "POST" && sub === "sync-clients") return router.handleRouterSyncClients(ctx);
+            if (method === "GET" && !sub) return router.handleRouterStatus(scoped);
+            if (method === "PUT" && !sub) return router.handleRouterSave(request, scoped);
+            if (method === "DELETE" && !sub) return router.handleRouterClear(scoped);
+            if (method === "POST" && sub === "test") return router.handleRouterTest(scoped);
+            if (method === "GET" && sub === "clients") return router.handleRouterClients(scoped);
+            if (method === "POST" && sub === "diagnostics") return router.handleRouterDiagnostics(request, scoped);
+            if (method === "POST" && sub === "sync-clients") return router.handleRouterSyncClients(scoped);
             break;
         }
         case "bandwidth":
-            if (method === "GET") return router.handleBandwidth(request, ctx);
+            if (method === "GET") return router.handleBandwidth(request, scoped);
             break;
         case "control": {
             const action = segments[2];
-            if (method === "POST" && action === "block") return control.handleBlock(request, ctx);
-            if (method === "POST" && action === "unblock") return control.handleUnblock(request, ctx);
+            if (method === "POST" && action === "block") return control.handleBlock(request, scoped);
+            if (method === "POST" && action === "unblock") return control.handleUnblock(request, scoped);
             break;
         }
         case "schedules": {
             const id = segments[2];
-            if (method === "GET" && !id) return control.handleScheduleList(ctx);
-            if (method === "POST" && !id) return control.handleScheduleCreate(request, ctx);
-            if (method === "DELETE" && id) return control.handleScheduleCancel(id, ctx);
+            if (method === "GET" && !id) return control.handleScheduleList(scoped);
+            if (method === "POST" && !id) return control.handleScheduleCreate(request, scoped);
+            if (method === "DELETE" && id) return control.handleScheduleCancel(id, scoped);
             break;
         }
         case "audit":
-            if (method === "GET") return system.handleAudit(request, ctx);
+            if (method === "GET") return system.handleAudit(request, scoped);
             break;
     }
 
@@ -229,7 +260,7 @@ async function serveStatic(pathname: string): Promise<Response> {
     return new Response("dashboard not built — run `bun run build:web`", { status: 503, headers: { "Content-Type": "text/plain" } });
 }
 
-const ctx = buildContext();
+const { ctx, bootstrapped } = await buildContext();
 
 export const server = Bun.serve({
     port: ctx.config.port,
@@ -246,10 +277,14 @@ export const server = Bun.serve({
 });
 
 console.log(`[portwatch] dashboard http://localhost:${server.port}`);
-if (ctx.config.adminPasswordGenerated) {
-    console.log(`[portwatch] admin password (generated, not stored): ${ctx.config.adminPassword}`);
+if (bootstrapped) {
+    if (ctx.config.adminPasswordGenerated) {
+        console.log(`[portwatch] created initial admin user; generated password (not stored): ${ctx.config.adminPassword}`);
+    } else {
+        console.log("[portwatch] created initial admin user 'admin' (password from PORTWATCH_ADMIN_PASSWORD)");
+    }
 } else {
-    console.log("[portwatch] admin password loaded from PORTWATCH_ADMIN_PASSWORD");
+    console.log("[portwatch] users already exist; PORTWATCH_ADMIN_PASSWORD ignored — the database is authoritative");
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

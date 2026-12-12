@@ -1,13 +1,21 @@
 import type { LoginResponse } from "../../shared/types";
+import type { AuthSession } from "../auth";
 import type { AppContext } from "./context";
 import { bearerToken, clientKey } from "./context";
 import { HttpError, jsonResponse, parseBody, requireString } from "./http";
 
-/** POST /api/login — rate-limited; returns a bearer token. */
+/**
+ * POST /api/login — rate-limited; returns a bearer token.
+ *
+ * The body is `{username?, password}`: omitting the username keeps the
+ * original single-password dashboard flow working (it targets the admin
+ * account), while an explicit username enables multi-user RBAC logins.
+ */
 export async function handleLogin(request: Request, ctx: AppContext): Promise<Response> {
     const body = await parseBody(request);
     const password = requireString(body, "password");
-    const session = await ctx.auth.login(clientKey(request), password);
+    const username = body.username === undefined ? "admin" : requireString(body, "username");
+    const session = await ctx.auth.login(clientKey(request), username, password);
     if (!session) {
         throw new HttpError(401, "unauthorized", "invalid credentials (or too many attempts; wait and retry)");
     }
@@ -21,10 +29,17 @@ export async function handleLogout(request: Request, ctx: AppContext): Promise<R
     return jsonResponse({ ok: true });
 }
 
-/** GET /api/auth/check — is the presented token still valid? */
-export function handleAuthCheck(request: Request, ctx: AppContext): Response {
-    const valid = ctx.auth.validate(bearerToken(request));
-    return jsonResponse({ authenticated: valid });
+/**
+ * GET /api/auth/check — is the presented token still valid? Answers
+ * `{authenticated:false}` (never 401) for revoked/expired tokens so clients
+ * can distinguish session state; when valid, reports who the caller is.
+ */
+export function handleAuthCheck(session: AuthSession | null): Response {
+    return jsonResponse({
+        authenticated: session !== null,
+        username: session?.username ?? null,
+        role: session?.role ?? null,
+    });
 }
 
 /** GET /api/health — process + CLI reachability signal. */
@@ -41,12 +56,8 @@ export async function handleHealth(ctx: AppContext): Promise<Response> {
     });
 }
 
-/** GET /api/events — SSE stream; token arrives as ?token= (EventSource). */
-export function handleEvents(request: Request, ctx: AppContext): Response {
-    const url = new URL(request.url);
-    if (!ctx.auth.validate(url.searchParams.get("token"))) {
-        throw new HttpError(401, "unauthorized", "missing or invalid token");
-    }
+/** GET /api/events — SSE stream; the caller's session was resolved in main.ts. */
+export function handleEvents(ctx: AppContext): Response {
     return ctx.hub.subscribe();
 }
 

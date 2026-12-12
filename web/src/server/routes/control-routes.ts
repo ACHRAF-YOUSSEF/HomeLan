@@ -1,17 +1,18 @@
 import type { AppContext } from "./context";
+import { actorOf } from "./context";
 import { badRequest, jsonResponse, parseBody } from "./http";
 
 /** POST /api/control/block — block a device's internet access (confirm required). */
 export async function handleBlock(request: Request, ctx: AppContext): Promise<Response> {
     const body = await parseBody(request);
-    await ctx.control.setInternetAccess("dashboard", requireIp(body), "block", body.confirm);
+    await ctx.control.setInternetAccess(actorOf(ctx), requireIp(body), "block", body.confirm);
     return jsonResponse({ ok: true });
 }
 
 /** POST /api/control/unblock — restore a device's internet access. */
 export async function handleUnblock(request: Request, ctx: AppContext): Promise<Response> {
     const body = await parseBody(request);
-    await ctx.control.setInternetAccess("dashboard", requireIp(body), "unblock", body.confirm);
+    await ctx.control.setInternetAccess(actorOf(ctx), requireIp(body), "unblock", body.confirm);
     return jsonResponse({ ok: true });
 }
 
@@ -31,12 +32,12 @@ export function handleScheduleList(ctx: AppContext): Response {
 /** POST /api/schedules — queue a block/unblock for a future time. */
 export async function handleScheduleCreate(request: Request, ctx: AppContext): Promise<Response> {
     const body = await parseBody(request);
-    const item = ctx.control.schedule("dashboard", { ip: requireIp(body), action: body.action, at: body.at });
+    const item = ctx.control.schedule(actorOf(ctx), { ip: requireIp(body), action: body.action, at: body.at });
     return jsonResponse(item, 201);
 }
 
 /** DELETE /api/schedules/:id — cancel a scheduled action. */
 export function handleScheduleCancel(id: string, ctx: AppContext): Response {
-    ctx.control.cancelSchedule("dashboard", id);
+    ctx.control.cancelSchedule(actorOf(ctx), id);
     return jsonResponse({ ok: true });
 }
