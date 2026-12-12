@@ -1,17 +1,22 @@
-[package]
-name = "portwatch"
+[workspace]
+resolver = "3"
+members = ["crates/portwatch-core", "crates/portwatch-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Lightweight local network discovery and monitoring tool"
 license = "MIT"
+publish = false
 
-[dependencies]
-clap = { version = "4.5", features = ["derive"] }
+# Shared dependency set — keeps every crate on identical versions.
+# Feature sets are the union of what core, cli and engine need; individual
+# crates declare only the deps they actually use.
+[workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+portwatch-core = { path = "crates/portwatch-core", version = "0.1.0" }

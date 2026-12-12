@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use portwatch::discovery;
-use portwatch::error::{Error, Result};
-use portwatch::history::{
+use portwatch_core::discovery;
+use portwatch_core::error::{Error, Result};
+use portwatch_core::history::{
     DeviceEntry, ScanDiff, ScanRecord, default_history_path, diff, load_history, now_rfc3339,
     save_history,
 };
-use portwatch::ip::Cidr;
-use portwatch::netinfo;
-use portwatch::probing;
+use portwatch_core::ip::Cidr;
+use portwatch_core::netinfo;
+use portwatch_core::probing;
 
 #[derive(Parser)]
 #[command(
@@ -224,8 +224,8 @@ struct PortsJson {
 /// Prints one compact JSON line. Encoding failures are impossible for the
 /// fixed shapes above but still funnelled into the standard error path.
 fn write_json<T: Serialize>(value: &T) -> Result<()> {
-    let text =
-        serde_json::to_string(value).map_err(|e| Error::Other(format!("JSON encoding failed: {e}")))?;
+    let text = serde_json::to_string(value)
+        .map_err(|e| Error::Other(format!("JSON encoding failed: {e}")))?;
     println!("{text}");
     Ok(())
 }
@@ -247,7 +247,11 @@ async fn discover_json(cidr: Cidr, args: &DiscoverArgs) -> Result<()> {
             let diff = diff(&previous.devices, &devices);
             ScanChangesJson {
                 added: diff.added.iter().map(discovery::describe_device).collect(),
-                removed: diff.removed.iter().map(discovery::describe_device).collect(),
+                removed: diff
+                    .removed
+                    .iter()
+                    .map(discovery::describe_device)
+                    .collect(),
             }
         });
 

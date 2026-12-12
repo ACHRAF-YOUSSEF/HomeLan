@@ -121,7 +121,11 @@ fn discover_json_flag_emits_a_parseable_document() {
         "--history",
         &history_str,
     ]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // stdout must be exactly one parseable JSON document — this is the
     // contract the Bun backend relies on.
