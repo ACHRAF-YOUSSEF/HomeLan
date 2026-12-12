@@ -1,0 +1,409 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { openDatabase } from "../src/db/index";
+import { runMigrations } from "../src/db/migrations";
+import { AuditRepo, DeviceRepo, GroupRepo, ImportLedger, ScanRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { importJsonState } from "../src/db/importer";
+import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
+
+const MIGRATIONS_DIR = join(import.meta.dir, "..", "src", "db", "migrations");
+
+function freshDb(): Database {
+  const db = openDatabase(":memory:");
+  runMigrations(db, MIGRATIONS_DIR);
+  return db;
+}
+
+function device(ip: string, overrides: Partial<DeviceRecord> = {}): DeviceRecord {
+  return {
+    ip,
+    hostname: null,
+    mac: null,
+    vendor: null,
+    name: null,
+    category: "unknown",
+    trusted: false,
+    firstSeen: "2026-01-01T00:00:00.000Z",
+    lastSeen: "2026-01-01T00:00:00.000Z",
+    reachable: true,
+    connectionStatus: "online",
+    internetAccess: "unknown",
+    blockReason: null,
+    openPorts: null,
+    lastScanSubnet: "10.0.0.0/24",
+    ...overrides,
+  };
+}
+
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("migrations", () => {
+    test("a fresh database gets the full Phase 1 schema, recorded in the ledger", () => {
+        const db = openDatabase(":memory:");
+        const applied = runMigrations(db, MIGRATIONS_DIR);
+        expect(applied).toBe(1);
+
+        const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
+        expect(ledger).toHaveLength(1);
+        expect(ledger[0].version).toBe(1);
+
+        const tables = new Set(
+            (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
+        );
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings"]) {
+            expect(tables.has(expected)).toBe(true);
+        }
+    });
+
+    test("re-running migrations is a no-op", () => {
+        const db = freshDb();
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(0);
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(0);
+    });
+
+    test("a failing migration rolls back entirely and leaves no ledger entry", () => {
+        const dir = tempDir("pw-mig-bad-");
+        writeFileSync(join(dir, "001_bad.sql"), "CREATE TABLE half_done (x INTEGER);\nTHIS IS NOT SQL;\n");
+        const db = openDatabase(":memory:");
+        expect(() => runMigrations(db, dir)).toThrow();
+
+        expect((db.query("SELECT count(*) AS n FROM schema_migrations").get() as { n: number }).n).toBe(0);
+        const tables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'half_done'").all() as unknown[]).length;
+        expect(tables).toBe(0);
+    });
+
+    test("migrations apply in version order across multiple files", () => {
+        const dir = tempDir("pw-mig-multi-");
+        writeFileSync(join(dir, "001_a.sql"), "CREATE TABLE a (x INTEGER);");
+        writeFileSync(join(dir, "002_b.sql"), "CREATE TABLE b (x INTEGER REFERENCES a(x));");
+        const db = openDatabase(":memory:");
+        expect(runMigrations(db, dir)).toBe(2);
+        expect((db.query("SELECT count(*) AS n FROM schema_migrations").get() as { n: number }).n).toBe(2);
+        // Foreign keys are on, so a childless insert into b must fail.
+        expect(() => db.query("INSERT INTO b (x) VALUES (1)").run()).toThrow();
+    });
+});
+
+describe("DeviceRepo", () => {
+    test("insert + get round-trips every field", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.5", { hostname: "host-a", mac: "aa:bb:cc:dd:ee:ff", openPorts: [22, 80], name: "Lab PC", trusted: true, category: "computer" }));
+
+        const record = repo.get("10.0.0.5");
+        expect(record).toBeDefined();
+        expect(record?.hostname).toBe("host-a");
+        expect(record?.mac).toBe("aa:bb:cc:dd:ee:ff");
+        expect(record?.openPorts).toEqual([22, 80]);
+        expect(record?.name).toBe("Lab PC");
+        expect(record?.trusted).toBe(true);
+        expect(record?.category).toBe("computer");
+        expect(record?.firstSeen).toBe("2026-01-01T00:00:00.000Z");
+    });
+
+    test("overlay-only rows survive with NULL timestamps and never_seen status", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.99", { firstSeen: "", lastSeen: "", reachable: false, connectionStatus: "never_seen", name: "Ghost" }));
+
+        const record = repo.get("10.0.0.99");
+        expect(record?.connectionStatus).toBe("never_seen");
+        expect(record?.reachable).toBe(false);
+        // Empty strings map to NULL in the DB and back to "" on the wire type.
+        expect(record?.firstSeen).toBe("");
+    });
+
+    test("updateFromScan refreshes observations without clobbering admin fields", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.5", { name: "Lab PC", trusted: true, category: "computer", internetAccess: "blocked", blockReason: "blocked by admin", openPorts: [22] }));
+
+        repo.updateFromScan(device("10.0.0.5", { hostname: "renamed", lastSeen: "2026-01-02T00:00:00.000Z" }), "10.0.0.0/24");
+
+        const record = repo.get("10.0.0.5");
+        expect(record?.hostname).toBe("renamed");
+        expect(record?.lastSeen).toBe("2026-01-02T00:00:00.000Z");
+        // Admin + control evidence untouched by a scan merge:
+        expect(record?.name).toBe("Lab PC");
+        expect(record?.trusted).toBe(true);
+        expect(record?.internetAccess).toBe("blocked");
+        expect(record?.blockReason).toBe("blocked by admin");
+        expect(record?.openPorts).toEqual([22]);
+        // first_seen is coalesced, never overwritten:
+        expect(record?.firstSeen).toBe("2026-01-01T00:00:00.000Z");
+    });
+
+    test("setAdminFields writes only provided fields and null-clears names", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.5"));
+
+        repo.setAdminFields("10.0.0.5", { name: "Workstation", category: "computer" });
+        expect(repo.get("10.0.0.5")?.name).toBe("Workstation");
+        expect(repo.get("10.0.0.5")?.category).toBe("computer");
+
+        repo.setAdminFields("10.0.0.5", { name: null });
+        expect(repo.get("10.0.0.5")?.name).toBeNull();
+        expect(repo.get("10.0.0.5")?.category).toBe("computer"); // untouched
+    });
+
+    test("control + port fields apply only to known devices", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        expect(repo.setInternetAccess("9.9.9.9", "blocked", "x")).toBe(false);
+        expect(repo.setOpenPorts("9.9.9.9", [80])).toBe(false);
+
+        repo.insert(device("10.0.0.5"));
+        expect(repo.setInternetAccess("10.0.0.5", "blocked", "blocked by admin")).toBe(true);
+        expect(repo.get("10.0.0.5")?.internetAccess).toBe("blocked");
+        expect(repo.setOpenPorts("10.0.0.5", [22, 443])).toBe(true);
+        expect(repo.get("10.0.0.5")?.openPorts).toEqual([22, 443]);
+    });
+
+    test("markAbsentOffline only touches the swept subnet", () => {
+        const db = freshDb();
+        const repo = new DeviceRepo(db);
+        repo.insert(device("10.0.0.5", { lastScanSubnet: "10.0.0.0/24" }));
+        repo.insert(device("10.0.0.6", { lastScanSubnet: "10.0.0.0/24" }));
+        repo.insert(device("192.168.1.5", { lastScanSubnet: "192.168.1.0/24" }));
+
+        const marked = repo.markAbsentOffline("10.0.0.0/24", ["10.0.0.6"], "2026-01-01T00:05:00.000Z");
+        expect(marked).toBe(1);
+        expect(repo.get("10.0.0.5")?.reachable).toBe(false);
+        expect(repo.get("10.0.0.6")?.reachable).toBe(true);
+        expect(repo.get("192.168.1.5")?.reachable).toBe(true); // different scope, untouched
+    });
+
+    test("CHECK constraints reject invalid enums", () => {
+        const db = freshDb();
+        expect(() =>
+            db.query("INSERT INTO devices (id, ip, category) VALUES ('x', '1.2.3.4', 'fridge')").run(),
+        ).toThrow();
+    });
+});
+
+describe("GroupRepo", () => {
+    test("create, list, add and remove members; deletion cascades", () => {
+        const db = freshDb();
+        const repo = new GroupRepo(db);
+        const group = repo.createGroup("g1", "Printers");
+        expect(group.memberIps).toEqual([]);
+
+        expect(repo.addMember("g1", "10.0.0.10")).toBe(true);
+        expect(repo.addMember("g1", "10.0.0.10")).toBe(false); // additive-only: duplicate is a no-op
+        expect(repo.addMember("g1", "10.0.0.11")).toBe(true);
+
+        expect(repo.listGroups()).toEqual([{ id: "g1", name: "Printers", memberIps: ["10.0.0.10", "10.0.0.11"] }]);
+
+        expect(repo.removeMember("g1", "10.0.0.10")).toBe(true);
+        expect(repo.removeMember("g1", "10.0.0.10")).toBe(false);
+        expect(repo.listGroups()[0].memberIps).toEqual(["10.0.0.11"]);
+
+        expect(repo.removeGroup("g1")).toBe(true);
+        expect(repo.removeGroup("g1")).toBe(false);
+        expect(repo.listGroups()).toEqual([]);
+        expect((db.query("SELECT count(*) AS n FROM device_group_members").get() as { n: number }).n).toBe(0); // cascade
+    });
+});
+
+describe("AuditRepo", () => {
+    test("append returns the entry; readTail is newest-first and respects the limit", () => {
+        const db = freshDb();
+        const repo = new AuditRepo(db);
+        repo.append({ actor: "dashboard", action: "first", detail: "d1", result: "ok" });
+        const second = repo.append({ actor: "admin", action: "second", target: { ip: "10.0.0.5", name: "x" }, detail: "d2", result: "error", error: "boom" });
+
+        expect(second.target).toEqual({ ip: "10.0.0.5", name: "x" });
+        const tail = repo.readTail(1);
+        expect(tail).toHaveLength(1);
+        expect(tail[0].action).toBe("second");
+        expect(tail[0].error).toBe("boom");
+
+        expect(repo.readTail(10).map((e) => e.action)).toEqual(["second", "first"]);
+        expect(repo.count()).toBe(2);
+    });
+});
+
+describe("ScanRepo", () => {
+
+    test("record stores the sweep and its evidence in one transaction", () => {
+        const db = freshDb();
+        const repo = new ScanRepo(db);
+        const id = repo.record("10.0.0.0/24", "2026-01-01T00:00:00Z", [{ ip: "10.0.0.5", hostname: "a", mac: "aa" }], "engine");
+        expect(id).toBeGreaterThan(0);
+
+        const scans = repo.list({ limit: 10 });
+        expect(scans).toHaveLength(1);
+        expect(scans[0].subnet).toBe("10.0.0.0/24");
+        expect(scans[0].devices).toEqual([{ ip: "10.0.0.5", hostname: "a", mac: "aa" }]);
+    });
+
+    test("list is newest-first with subnet filter and limit", () => {
+        const db = freshDb();
+        const repo = new ScanRepo(db);
+        repo.record("10.0.0.0/24", "2026-01-01T00:00:00Z", [{ ip: "10.0.0.1" }], "engine");
+        repo.record("192.168.1.0/24", "2026-01-02T00:00:00Z", [{ ip: "192.168.1.1" }], "engine");
+        repo.record("10.0.0.0/24", "2026-01-03T00:00:00Z", [{ ip: "10.0.0.2" }], "engine");
+
+        expect(repo.list({ limit: 10 }).map((s) => s.subnet)).toEqual(["10.0.0.0/24", "192.168.1.0/24", "10.0.0.0/24"]);
+        expect(repo.list({ subnet: "10.0.0.0/24", limit: 10 }).map((s) => s.timestamp)).toEqual(["2026-01-03T00:00:00Z", "2026-01-01T00:00:00Z"]);
+        expect(repo.list({ limit: 1 })).toHaveLength(1);
+    });
+
+    test("prune keeps the newest N sweeps and cascades device evidence", () => {
+        const db = freshDb();
+        const repo = new ScanRepo(db);
+        for (let i = 0; i < 5; i++) {
+            repo.record("10.0.0.0/24", `2026-01-0${i + 1}T00:00:00Z`, [{ ip: `10.0.0.${i + 1}` }], "engine");
+        }
+        expect(repo.prune(2)).toBe(3);
+        const remaining = repo.list({ limit: 10 });
+        expect(remaining).toHaveLength(2);
+        expect(remaining[0].timestamp).toBe("2026-01-05T00:00:00Z");
+        expect((db.query("SELECT count(*) AS n FROM scan_devices").get() as { n: number }).n).toBe(2);
+        expect(repo.prune(10)).toBe(0); // under the cap: no-op
+    });
+});
+
+describe("UserRepo + SessionRepo", () => {
+    test("users are unique by username and findable", () => {
+        const db = freshDb();
+        const users = new UserRepo(db);
+        users.create("admin", "$argon2id$fake-hash");
+        expect(users.count()).toBe(1);
+        expect(users.findByUsername("admin")?.password_hash).toBe("$argon2id$fake-hash");
+        expect(users.findByUsername("nobody")).toBeUndefined();
+        expect(() => users.create("admin", "other")).toThrow();
+    });
+
+    test("sessions validate by hash, revoke, and prune on expiry", () => {
+        const db = freshDb();
+        const users = new UserRepo(db);
+        const sessions = new SessionRepo(db);
+        const user = users.create("admin", "hash");
+
+        sessions.create("hash-of-token-1", user.id, Date.now() + 60_000);
+        sessions.create("hash-of-token-2", user.id, Date.now() - 1); // already expired
+        sessions.create("hash-of-token-3", user.id, Date.now() - 1); // expired, never validated
+
+        expect(sessions.isValid("hash-of-token-1")).toBe(true);
+        expect(sessions.isValid("hash-of-token-2")).toBe(false); // lazy cleanup removes it
+        expect(sessions.isValid("hash-of-token-3")).toBe(false); // lazy cleanup removes it too
+
+        sessions.revoke("hash-of-token-1");
+        expect(sessions.isValid("hash-of-token-1")).toBe(false);
+
+        // Nothing expired remains: both expired rows were cleaned lazily.
+        expect(sessions.pruneExpired()).toBe(0);
+
+        // A fresh expired row that no request ever touches is what prune exists for.
+        sessions.create("hash-of-token-4", user.id, Date.now() - 1);
+        expect(sessions.pruneExpired()).toBe(1);
+        expect((db.query("SELECT count(*) AS n FROM sessions").get() as { n: number }).n).toBe(0); // everything cleaned
+    });
+});
+
+describe("JSON importer", () => {
+    function seed(dataDir: string): void {
+        writeFileSync(
+            join(dataDir, "inventory.json"),
+            JSON.stringify({
+                overlays: {
+                    "10.0.0.5": { name: "Lab Laptop", category: "computer", trusted: true },
+                    "10.0.0.6": { name: "Printer" },
+                },
+                groups: [{ id: "g-print", name: "Office", memberIps: ["10.0.0.6"] }],
+            }),
+        );
+        writeFileSync(
+            join(dataDir, "audit.jsonl"),
+            [
+                JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", actor: "dashboard", action: "login", detail: "session started", result: "ok" }),
+                JSON.stringify({ timestamp: "2026-01-02T00:00:00.000Z", actor: "dashboard", action: "block_internet 10.0.0.7", target: { ip: "10.0.0.7" }, detail: "router applied", result: "ok" }),
+            ].join("\n") + "\n",
+        );
+    }
+
+    test("imports overlays, groups and audit entries, preserving originals", () => {
+        const dataDir = tempDir("pw-import-");
+        seed(dataDir);
+        const inventoryBefore = readFileSync(join(dataDir, "inventory.json"), "utf8");
+        const auditBefore = readFileSync(join(dataDir, "audit.jsonl"), "utf8");
+
+        const db = freshDb();
+        const report = importJsonState(db, dataDir);
+
+        expect(report.imported.sort()).toEqual(["audit.jsonl", "inventory.json"]);
+        expect(report.auditLines).toBe(2);
+        expect(report.placeholderDevices).toBe(2);
+
+        const devices = new DeviceRepo(db);
+        const laptop = devices.get("10.0.0.5");
+        expect(laptop?.name).toBe("Lab Laptop");
+        expect(laptop?.trusted).toBe(true);
+        expect(laptop?.connectionStatus).toBe("never_seen"); // no fabricated scan evidence
+        expect(devices.get("10.0.0.6")?.name).toBe("Printer");
+
+        expect(new GroupRepo(db).listGroups()).toEqual([{ id: "g-print", name: "Office", memberIps: ["10.0.0.6"] }]);
+        expect(new AuditRepo(db).readTail(10).map((e) => e.action)).toEqual(["block_internet 10.0.0.7", "login"]);
+
+        // Originals are backup material: never modified by the import.
+        expect(readFileSync(join(dataDir, "inventory.json"), "utf8")).toBe(inventoryBefore);
+        expect(readFileSync(join(dataDir, "audit.jsonl"), "utf8")).toBe(auditBefore);
+    });
+
+    test("re-running is a no-op (hash + offset ledgers)", () => {
+        const dataDir = tempDir("pw-import-idem-");
+        seed(dataDir);
+        const db = freshDb();
+        importJsonState(db, dataDir);
+
+        const second = importJsonState(db, dataDir);
+        expect(second.imported).toEqual([]);
+        expect(second.auditLines).toBe(0);
+        expect((new DeviceRepo(db)).all().filter((d) => d.ip.startsWith("10.0.0.")).length).toBe(2);
+        expect(new AuditRepo(db).count()).toBe(2);
+    });
+
+    test("appended audit lines are imported without touching earlier entries", () => {
+        const dataDir = tempDir("pw-import-append-");
+        seed(dataDir);
+        const db = freshDb();
+        importJsonState(db, dataDir);
+
+        writeFileSync(
+            join(dataDir, "audit.jsonl"),
+            readFileSync(join(dataDir, "audit.jsonl"), "utf8") +
+                JSON.stringify({ timestamp: "2026-01-03T00:00:00.000Z", actor: "scheduler", action: "schedule_block 10.0.0.8", detail: "queued", result: "ok" }) + "\n",
+        );
+
+        const report = importJsonState(db, dataDir);
+        expect(report.auditLines).toBe(1);
+        const actions = new AuditRepo(db).readTail(10).map((e) => e.action);
+        expect(actions).toEqual(["schedule_block 10.0.0.8", "block_internet 10.0.0.7", "login"]);
+    });
+
+    test("a corrupt inventory file is skipped, not half-imported", () => {
+        const dataDir = tempDir("pw-import-corrupt-");
+        writeFileSync(join(dataDir, "inventory.json"), "{not json");
+        const db = freshDb();
+        const report = importJsonState(db, dataDir);
+        expect(report.imported).toEqual([]);
+        expect(report.warnings.join(" ")).toContain("corrupt");
+        // Ledger untouched → a repaired file will import on the next start.
+        expect(new ImportLedger(db).get("inventory.json")).toBeNull();
+    });
+});
