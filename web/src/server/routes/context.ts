@@ -10,7 +10,7 @@ import type { WatchManager } from "../../services/watch-manager";
 import type { AuthSession, AuthService } from "../auth";
 import type { WsHub } from "../ws-hub";
 import type { UserRole } from "../../shared/types";
-import type { GroupRepo, ScanRepo, ServiceSeedRepo } from "../../db/repos";
+import type { AlertRepo, GroupRepo, ScanRepo, ServiceSeedRepo } from "../../db/repos";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
@@ -23,6 +23,8 @@ export interface AppContext {
     scans: ScanRepo;
     /** Well-known port → service-name seeds (labels only, migration 004). */
     services: ServiceSeedRepo;
+    /** Lightweight unknown-device alerts (commit M, migration 005). */
+    alerts: AlertRepo;
     audit: AuditSink;
     hub: WsHub;
     auth: AuthService;

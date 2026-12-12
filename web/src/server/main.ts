@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -21,6 +21,7 @@ import { HttpError, toErrorResponse } from "./routes/http";
 import * as system from "./routes/system-routes";
 import * as scan from "./routes/scan-routes";
 import * as devices from "./routes/device-routes";
+import * as alerts from "./routes/alert-routes";
 import * as router from "./routes/router-routes";
 import * as control from "./routes/control-routes";
 import { v1Dispatch } from "./routes/v1";
@@ -51,11 +52,13 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const config = loadConfig();
 
     const db = openAuthoritativeStore(config.dataDir);
+    const alertRepo = new AlertRepo(db);
     const store = new DeviceStore(undefined, {
         devices: new DeviceRepo(db),
         scans: new ScanRepo(db),
         identities: new IdentityRepo(db),
         events: new DeviceEventRepo(db),
+        alerts: alertRepo,
     });
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
@@ -97,7 +100,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, audit, hub, auth, session: null, watch, routerManager, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, control, schedules },
         bootstrapped,
     };
 }
@@ -126,6 +129,7 @@ function minRoleFor(method: string, segments: string[]): UserRole {
     if (resource === "discover" || resource === "ports") return "operator";
     if (resource === "watch" && method === "POST") return "operator";
     if (resource === "devices" && method === "PATCH") return "operator";
+    if (resource === "alerts" && method === "POST") return "operator"; // dismissing is an operational act
     if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
     return "admin"; // router configuration & credentials, future user management
 }
@@ -226,6 +230,12 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
         case "services":
             if (method === "GET") return devices.handleServiceSeeds(scoped);
             break;
+        case "alerts": {
+            const id = segments[2];
+            if (method === "GET" && !id) return alerts.handleAlertList(scoped);
+            if (id && method === "POST" && segments[3] === "dismiss") return alerts.handleAlertDismiss(id, scoped);
+            break;
+        }
         case "audit":
             if (method === "GET") return system.handleAudit(request, scoped);
             break;

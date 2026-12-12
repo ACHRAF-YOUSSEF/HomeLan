@@ -1,5 +1,5 @@
 import type {
-    AuditEntry, DeviceGroup, DeviceRecord, HistoryScan, NetworkInfo, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
+    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, HistoryScan, NetworkInfo, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -15,6 +15,8 @@ export interface AppState {
     history: HistoryScan[];
     /** Well-known port → service-name seeds (labels only; commit L). */
     services: ServiceSeed[];
+    /** Unknown-device alerts (commit M); the open ones drive the nav badge. */
+    alerts: AlertRecord[];
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -29,6 +31,7 @@ class Store {
         token: localStorage.getItem(TOKEN_KEY),
         devices: [], groups: [], info: null, watch: null, router: null, audit: [], schedules: [], history: [],
         services: [],
+        alerts: [],
         liveConnected: false,
         lastScanReport: null,
     };
@@ -125,7 +128,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -134,6 +137,7 @@ class Store {
             this.request<{ schedules: ScheduledAction[] }>("/api/v1/schedules"),
             this.request<{ scans: HistoryScan[] }>("/api/v1/history?limit=30"),
             this.request<{ services: ServiceSeed[] }>("/api/v1/services"),
+            this.request<{ alerts: AlertRecord[] }>("/api/v1/alerts"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -149,6 +153,7 @@ class Store {
         assign(schedules, (v) => { this.state.schedules = v.schedules; });
         assign(history, (v) => { this.state.history = v.scans ?? []; });
         assign(services, (v) => { this.state.services = v.services ?? []; });
+        assign(alerts, (v) => { this.state.alerts = v.alerts ?? []; });
 
         this.bootstrapped = true;
         this.notify();
@@ -228,14 +233,38 @@ class Store {
             case "inventory_changed":
                 void this.refreshDevices();
                 break;
+            case "alert_updated":
+                this.upsertAlert(frame.payload as AlertRecord);
+                this.notify({ type: "alert_updated" });
+                break;
         }
+    }
+
+    /**
+     * Idempotent by id: a re-delivered alert replaces its earlier copy, a
+     * new one lands on top. Raised alerts also ride the scan report, so
+     * both paths funnel through here and the badge never double-counts.
+     */
+    private upsertAlert(alert: AlertRecord): void {
+        const idx = this.state.alerts.findIndex((a) => a.id === alert.id);
+        if (idx >= 0) this.state.alerts[idx] = alert;
+        else this.state.alerts = [alert, ...this.state.alerts];
+        this.state.alerts = this.state.alerts.slice(0, 200);
+    }
+
+    /** Public entry for views acting on an alert (e.g. the dismiss button). */
+    applyAlert(alert: AlertRecord): void {
+        this.upsertAlert(alert);
+        this.notify({ type: "alert_updated" });
     }
 
     private applyScanReport(report: ScanMergeReport): void {
         // The server already merged this sweep into its registry; the client
         // just re-fetches the device list so badges never lag behind events.
         this.state.lastScanReport = report;
+        for (const alert of report.alerts) this.upsertAlert(alert);
         if (report.added.length > 0) toast(`${report.added.length} new device(s) appeared`, "success", 2500);
+        if (report.alerts.length > 0) toast(`${report.alerts.length} unknown device(s) need review`, "info", 5000);
         void this.refreshDevices();
         this.notify({ type: "scan" });
     }

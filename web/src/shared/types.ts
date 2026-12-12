@@ -126,6 +126,38 @@ export interface ScanMergeReport {
   newlyReachable: string[];
   wentOffline: string[];
   changedFields: string[];
+  /** Unknown-device alerts this sweep raised (commit M); empty when none. */
+  alerts: AlertRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// Alerts (commit M, lightweight): surfaced once per unknown device. The
+// full evidence/confidence/ack model is Phase 5 work (audit §19); this is
+// the honest minimum — one open alert per unclassified, untrusted device,
+// dismissed directly or by classifying/trusting it. Dismissal is sticky.
+// ---------------------------------------------------------------------------
+
+/** Alert vocabulary; Phase 5 widens this alongside the security detectors. */
+export type AlertKind = "unknown_device";
+
+export type AlertStatus = "open" | "dismissed";
+
+export interface AlertRecord {
+  id: number;
+  kind: AlertKind;
+  /** The permanent device UUID the alert is about (never an IP — see below). */
+  deviceId: string;
+  /**
+   * The device's current IPv4 address, resolved by joining devices at read
+   * time. Alerts are keyed by UUID, so a DHCP move never leaves an alert
+   * pointing at a stale address.
+   */
+  deviceIp: string;
+  /** Human-readable evidence snapshot taken when the alert was raised. */
+  message: string;
+  status: AlertStatus;
+  createdAt: string;
+  dismissedAt: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +425,10 @@ export type ServerEvent =
   | { type: "audit"; payload: AuditEntry }
   | { type: "router_status"; payload: RouterStatus }
   | { type: "control"; payload: ControlEventPayload }
-  | { type: "inventory_changed" };
+  | { type: "inventory_changed" }
+  // An alert changed state (raised alerts also ride the scan report); the
+  // full record lets every client upsert by id without a refetch.
+  | { type: "alert_updated"; payload: AlertRecord };
 
 /** Errors carry a machine-readable code so the frontend can react to them. */
 export type ApiErrorCode =

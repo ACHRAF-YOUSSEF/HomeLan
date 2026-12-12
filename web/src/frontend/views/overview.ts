@@ -1,4 +1,5 @@
 import { LayoutDashboard, Play, Square } from "lucide";
+import type { AlertRecord } from "../../shared/types";
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
 import { esc, iconSvg, timeAgo, toast } from "../ui";
@@ -39,6 +40,12 @@ const module: ViewModule = {
             </div>
         </div>
 
+        <div class="card" style="margin-top:16px">
+            <h3>Unknown devices</h3>
+            <p class="card-sub">Discovered without a category or trust assignment. Dismissal is sticky — re-discovery never re-opens one.</p>
+            ${alertsCard(state)}
+        </div>
+
         <div class="table-wrap" style="margin-top:16px">
             <table class="data">
                 <thead><tr><th></th><th>IP</th><th>Name / hostname</th><th>Vendor</th><th>Last seen</th><th>Internet</th></tr></thead>
@@ -72,11 +79,45 @@ const module: ViewModule = {
                 await store.refreshDevices();
             } catch (error) { toast((error as Error).message, "error"); }
         });
+        for (const button of root.querySelectorAll<HTMLButtonElement>('[data-act="alert-dismiss"]')) {
+            button.addEventListener("click", async () => {
+                const id = button.dataset.id ?? "";
+                try {
+                    const updated = await store.request<AlertRecord>(`/api/v1/alerts/${id}/dismiss`, { method: "POST" });
+                    store.applyAlert(updated); // server broadcast applies the same idempotent upsert
+                    toast(`Dismissed alert #${id}`);
+                } catch (error) { toast((error as Error).message, "error"); }
+            });
+        }
     },
 };
 
 function statCard(label: string, value: string, sub: string): string {
     return `<div class="card"><div class="stat"><span class="value">${esc(value)}</span><span class="unit">${esc(label)}</span></div><div class="card-sub" style="margin:6px 0 0">${esc(sub)}</div></div>`;
+}
+
+/**
+ * Open unknown-device alerts (commit M). The IP column resolves the device
+ * row live, so a DHCP move updates it; the message is the evidence snapshot
+ * frozen at raise time — both shown deliberately, never merged.
+ */
+function alertsCard(state: Parameters<typeof module.render>[0]): string {
+    const open = state.alerts.filter((a) => a.status === "open");
+    if (open.length === 0) {
+        return `<p class="dim" style="margin:0">No open alerts — every discovered device carries a category or trust assignment.</p>`;
+    }
+    return `<table class="data">
+        <thead><tr><th>IP</th><th>Detail</th><th>Raised</th><th></th></tr></thead>
+        <tbody>
+            ${open.map((a) => `
+                <tr>
+                    <td class="mono">${esc(a.deviceIp)}</td>
+                    <td class="dim">${esc(a.message)}</td>
+                    <td class="dim">${timeAgo(a.createdAt)}</td>
+                    <td><button class="btn btn-sm btn-ghost" data-act="alert-dismiss" data-id="${a.id}">Dismiss</button></td>
+                </tr>`).join("")}
+        </tbody>
+    </table>`;
 }
 
 function monitoringRow(state: Parameters<typeof module.render>[0]): string {

@@ -160,6 +160,97 @@ describe("service seeds (commit L)", () => {
     });
 });
 
+describe("alerts (commit M)", () => {
+    /**
+     * Seeds one device + one open alert straight into the shared SQLite
+     * file (WAL + busy timeout make this safe against the running server).
+     * The raise path needs the Rust engine, which is not part of this
+     * suite — the HTTP surface under test only reads and dismisses.
+     * Each call needs a unique tag: devices.id/ip and alerts'
+     * (kind, device_id) are both unique.
+     */
+    let alertSeedCounter = 0;
+    function seedOpenAlert(): { id: number; ip: string } {
+        alertSeedCounter += 1;
+        const tag = `seed-${alertSeedCounter}`;
+        const ip = `10.7.7.${alertSeedCounter}`;
+        const db = openDatabase(join(dataDir, "portwatch.db"));
+        try {
+            db.query(
+                `INSERT INTO devices (id, ip, hostname, category, trusted, reachable, connection_status, internet_access)
+                 VALUES (?, ?, NULL, 'unknown', 0, 0, 'never_seen', 'unknown')`,
+            ).run(`dev-alert-${tag}`, ip);
+            const result = db.query(
+                `INSERT INTO alerts (kind, device_id, message, status, created_at)
+                 VALUES ('unknown_device', ?, ?, 'open', '2026-01-01T00:00:00.000Z')`,
+            ).run(`dev-alert-${tag}`, `Discovered ${ip} — no category or trust assignment yet`);
+            return { id: Number(result.lastInsertRowid), ip };
+        } finally {
+            db.close();
+        }
+    }
+
+    test("GET /api/v1/alerts lists alerts under data; reads are viewer-level", async () => {
+        const seeded = seedOpenAlert();
+        const response = await fetch(`${base}/api/v1/alerts`, { headers: json(tokens.viewer) });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { data: { alerts: Array<{ id: number; kind: string; deviceIp: string; status: string; message: string }> } };
+        const found = body.data.alerts.find((a) => a.id === seeded.id);
+        expect(found?.kind).toBe("unknown_device");
+        expect(found?.deviceIp).toBe(seeded.ip); // resolved by join, never stale
+        expect(found?.status).toBe("open");
+        expect(found?.message).toContain(seeded.ip);
+    });
+
+    test("anonymous callers get 401", async () => {
+        const response = await fetch(`${base}/api/v1/alerts`);
+        expect(response.status).toBe(401);
+    });
+
+    test("viewer dismissal is 403 — dismissing is an operational act", async () => {
+        const seeded = seedOpenAlert();
+        const response = await fetch(`${base}/api/v1/alerts/${seeded.id}/dismiss`, { method: "POST", headers: json(tokens.viewer) });
+        expect(response.status).toBe(403);
+        expect(((await response.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+    });
+
+    test("operator dismissal flips status and is idempotent", async () => {
+        const seeded = seedOpenAlert();
+
+        const first = await fetch(`${base}/api/v1/alerts/${seeded.id}/dismiss`, { method: "POST", headers: json(tokens.operator) });
+        expect(first.status).toBe(200);
+        const body = await first.json() as { data: { status: string; dismissedAt: string | null } };
+        expect(body.data.status).toBe("dismissed");
+        expect(body.data.dismissedAt).not.toBeNull();
+
+        // Re-dismiss: the same record comes back, unchanged — no error, no
+        // second timestamp. Clients never have to race the state.
+        const second = await fetch(`${base}/api/v1/alerts/${seeded.id}/dismiss`, { method: "POST", headers: json(tokens.operator) });
+        expect(second.status).toBe(200);
+        const again = await second.json() as { data: { status: string; dismissedAt: string | null } };
+        expect(again.data.status).toBe("dismissed");
+        expect(again.data.dismissedAt).toBe(body.data.dismissedAt);
+    });
+
+    test("an unknown alert id is 404; a malformed id is 400", async () => {
+        const missing = await fetch(`${base}/api/v1/alerts/999999/dismiss`, { method: "POST", headers: json(tokens.operator) });
+        expect(missing.status).toBe(404);
+        expect(((await missing.json()) as { error: { code: string } }).error.code).toBe("not_found");
+
+        const malformed = await fetch(`${base}/api/v1/alerts/abc/dismiss`, { method: "POST", headers: json(tokens.operator) });
+        expect(malformed.status).toBe(400);
+        expect(((await malformed.json()) as { error: { code: string } }).error.code).toBe("bad_request");
+    });
+
+    test("the legacy /api/alerts surface answers unwrapped", async () => {
+        const response = await fetch(`${base}/api/alerts`, { headers: json(tokens.admin) });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { alerts?: unknown[]; data?: unknown };
+        expect(Array.isArray(body.alerts)).toBe(true);
+        expect(body.data).toBeUndefined();
+    });
+});
+
 describe("v1 error shape is unchanged", () => {
     test("anonymous callers get 401 { error: { code, message } }", async () => {
         const response = await fetch(`${base}/api/v1/devices`);

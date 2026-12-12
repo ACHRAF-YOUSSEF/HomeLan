@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo } from "../src/db/repos";
+import { AlertRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ScanRepo, ensurePlaceholderDevice } from "../src/db/repos";
 import { DeviceStore } from "../src/services/device-store";
 import type { DeviceOverlay, ScannedDevice } from "../src/shared/types";
 
@@ -24,6 +24,7 @@ function persistedStore() {
             scans: new ScanRepo(db),
             identities: new IdentityRepo(db),
             events: new DeviceEventRepo(db),
+            alerts: new AlertRepo(db),
         });
     return { db, store: make(), make };
 }
@@ -457,5 +458,141 @@ describe("DeviceStore write-through persistence", () => {
         const record = new DeviceRepo(db).get("10.0.0.5");
         expect(record?.mac).toBe("DE:AD:BE:EF:00:01");
         expect(record?.macLocal).toBe(true);
+    });
+});
+
+describe("DeviceStore unknown-device alerts (commit M)", () => {
+    test("a discovered unknown device raises one alert, carried on the scan report", () => {
+        const { db, store } = persistedStore();
+        const report = store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", hostname: "mystery", mac: "B8:27:EB:00:11:22:33" }]);
+
+        expect(report.alerts).toHaveLength(1);
+        const alert = report.alerts[0];
+        expect(alert.kind).toBe("unknown_device");
+        expect(alert.status).toBe("open");
+        expect(alert.deviceIp).toBe("10.0.0.5");
+        expect(alert.message).toContain("10.0.0.5");
+        expect(alert.message).toContain("mystery");
+        expect(alert.message).toContain("B8:27:EB:00:11:22:33");
+
+        // Durable too: the badge survives a restart.
+        const alerts = new AlertRepo(db);
+        expect(alerts.list()).toHaveLength(1);
+        expect(alerts.list()[0].status).toBe("open");
+    });
+
+    test("re-discovery never re-raises — the report stays clean on later sweeps", () => {
+        const { db, store } = persistedStore();
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5" }]);
+
+        const later = store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.5" }, { ip: "10.0.0.6" }]);
+        expect(later.alerts).toHaveLength(1); // only the genuinely new device
+        expect(later.alerts[0].deviceIp).toBe("10.0.0.6");
+
+        const alerts = new AlertRepo(db);
+        expect(alerts.list()).toHaveLength(2); // one per device, never per sighting
+    });
+
+    test("trusted or categorized devices never raise", () => {
+        const { db, store } = persistedStore();
+        // Overlay applied at first sighting: trusted from the start.
+        const overlays = new Map<string, DeviceOverlay>([["10.0.0.7", { trusted: true }]]);
+        const trustedStore = new DeviceStore(overlays, {
+            devices: new DeviceRepo(db),
+            scans: new ScanRepo(db),
+            identities: new IdentityRepo(db),
+            events: new DeviceEventRepo(db),
+            alerts: new AlertRepo(db),
+        });
+        const report = trustedStore.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.7" }]);
+        expect(report.alerts).toHaveLength(0);
+
+        // A device categorized before the sweep also stays quiet.
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.8" }]);
+        store.setOverlay("10.0.0.8", { category: "printer" });
+        const later = store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.8" }]);
+        expect(later.alerts).toHaveLength(0);
+        expect(new AlertRepo(db).countOpen()).toBe(0); // the .8 alert was dismissed by the edit
+    });
+
+    test("setOverlay dismisses the open alert; a name-only edit does not", () => {
+        const { db, store } = persistedStore();
+        const alerts = new AlertRepo(db);
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5" }]);
+        expect(alerts.countOpen()).toBe(1);
+
+        store.setOverlay("10.0.0.5", { name: "Workstation" }); // cosmetic: alert stays open
+        expect(alerts.countOpen()).toBe(1);
+
+        store.setOverlay("10.0.0.5", { category: "computer" }); // classified: dismissed
+        expect(alerts.countOpen()).toBe(0);
+        expect(alerts.list()[0].status).toBe("dismissed");
+
+        // And the dismissal is sticky: rediscovery never resurrects it.
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.5" }]);
+        expect(alerts.countOpen()).toBe(0);
+        expect(alerts.list()).toHaveLength(1);
+    });
+
+    test("trust alone also dismisses the open alert", () => {
+        const { db, store } = persistedStore();
+        const alerts = new AlertRepo(db);
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5" }]);
+        store.setOverlay("10.0.0.5", { trusted: true });
+        expect(alerts.countOpen()).toBe(0);
+    });
+
+    test("router-sourced additions never raise — the operator asked for that listing", () => {
+        const { db, store } = persistedStore();
+        const merged = store.mergeRouterClients([{ ip: "10.0.0.5", mac: "B8:27:EB:00:11:22:33", name: "printer" }]);
+        expect(merged.added).toBe(1);
+        expect(new AlertRepo(db).countOpen()).toBe(0);
+    });
+
+    test("regression: a runtime placeholder + a later sweep adopts the row instead of crashing", () => {
+        // Group adds after boot write a never-scanned placeholder directly to
+        // SQLite (ensurePlaceholderDevice), behind the store's back. A later
+        // sweep discovering that IP used to hit devices.ip's UNIQUE constraint
+        // — the adoption path updates the durable row instead.
+        const { db, store } = persistedStore();
+        const devices = new DeviceRepo(db);
+        expect(ensurePlaceholderDevice(db, "10.0.0.77")).toBe(true);
+        const placeholderId = devices.idForIp("10.0.0.77")!;
+
+        const report = store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.77", hostname: "adopted-host", mac: "B8:27:EB:00:11:22:33" }]);
+
+        // No crash, no duplicate: the placeholder's UUID survived the adoption.
+        expect(devices.idForIp("10.0.0.77")).toBe(placeholderId);
+        expect(report.added).toHaveLength(0); // adoption is not a "new device"
+        expect(report.changedFields.some((c) => c.includes("placeholder_adopted"))).toBe(true);
+        expect(report.newlyReachable).toContain("10.0.0.77");
+
+        // The sweep's observations landed; the record is online now.
+        const record = store.get("10.0.0.77");
+        expect(record?.hostname).toBe("adopted-host");
+        expect(record?.mac).toBe("B8:27:EB:00:11:22:33");
+        expect(record?.reachable).toBe(true);
+        expect(record?.connectionStatus).toBe("online");
+
+        // Unknown + untrusted, so the alert still raises — once.
+        const alerts = new AlertRepo(db);
+        expect(report.alerts).toHaveLength(1);
+        expect(alerts.countOpen()).toBe(1);
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.77" }]);
+        expect(alerts.list()).toHaveLength(1); // raise-once holds across adopt + rediscover
+    });
+
+    test("an alert follows the device across a DHCP move (keyed by UUID, not IP)", () => {
+        const { db, store } = persistedStore();
+        const alerts = new AlertRepo(db);
+        store.applyScan("10.0.0.0/24", T0, [{ ip: "10.0.0.5", mac: "B8:27:EB:00:11:22:33" }]);
+        const deviceId = new DeviceRepo(db).idForIp("10.0.0.5")!;
+
+        store.applyScan("10.0.0.0/24", T1, [{ ip: "10.0.0.9", mac: "B8:27:EB:00:11:22:33" }]); // moved
+
+        const listed = alerts.list();
+        expect(listed).toHaveLength(1); // no second alert for the "new" IP
+        expect(listed[0].deviceId).toBe(deviceId);
+        expect(listed[0].deviceIp).toBe("10.0.0.9"); // resolved live, never stale
     });
 });

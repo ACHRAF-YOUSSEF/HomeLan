@@ -54,8 +54,17 @@ function renderApp(root: HTMLElement): void {
 }
 
 function renderSidebar(activeId: string): string {
+    // Unknown-device alerts (commit M) badge the Devices entry: the count
+    // of open alerts, so an unclassified device is visible from any view.
+    const openAlerts = store.state.alerts.filter((a) => a.status === "open").length;
     const items = Object.values(VIEWS)
-        .map((v) => `<a class="nav-item ${v.id === activeId ? "active" : ""}" href="#/${v.id}">${iconSvg(v.icon)}<span>${v.title}</span></a>`)
+        .map((v) => {
+            const badge =
+                v.id === "devices" && openAlerts > 0
+                    ? `<span class="nav-badge" title="${openAlerts} unknown device(s) need review">${openAlerts > 9 ? "9+" : String(openAlerts)}</span>`
+                    : "";
+            return `<a class="nav-item ${v.id === activeId ? "active" : ""}" href="#/${v.id}">${iconSvg(v.icon)}<span>${v.title}</span>${badge}</a>`;
+        })
         .join("");
     const watch = store.state.watch;
     return `

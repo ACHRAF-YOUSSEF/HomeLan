@@ -74,7 +74,7 @@ function fakeStore(applied: AppliedScan[]): DeviceStore {
   return {
     applyScan(subnet: string, scannedAt: string, scanned: unknown[], source: string): ScanMergeReport {
       applied.push({ subnet, scannedAt, count: scanned.length, source });
-      return { subnet, scannedAt, total: scanned.length, added: [], newlyReachable: [], wentOffline: [], changedFields: [] };
+      return { subnet, scannedAt, total: scanned.length, added: [], newlyReachable: [], wentOffline: [], changedFields: [], alerts: [] };
     },
   } as unknown as DeviceStore;
 }

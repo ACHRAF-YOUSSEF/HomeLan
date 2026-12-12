@@ -1,4 +1,5 @@
 import type {
+    AlertRecord,
     ConnectionStatus,
     DeviceCategory,
     DeviceEventKind,
@@ -10,7 +11,8 @@ import type {
     ScanSource,
     ScannedDevice,
 } from "../shared/types";
-import type { DeviceEventRepo, DeviceRepo, IdentityRepo, ScanRepo } from "../db/repos";
+import type { AlertRepo, DeviceEventRepo, DeviceRepo, IdentityRepo, ScanRepo } from "../db/repos";
+import { nowIso } from "../db/index";
 import { isLocallyAdministered, lookupVendor } from "./oui";
 
 /** Mirrors the Rust CLI's history cap so both stores age out alike. */
@@ -28,6 +30,8 @@ export interface DevicePersistence {
     scans: ScanRepo;
     identities?: IdentityRepo;
     events?: DeviceEventRepo;
+    /** Lightweight unknown-device alerts (commit M); optional like the rest. */
+    alerts?: AlertRepo;
 }
 
 /** Compares two dotted IPv4 strings octet by octet. */
@@ -81,6 +85,7 @@ export class DeviceStore {
             newlyReachable: [],
             wentOffline: [],
             changedFields: [],
+            alerts: [],
         };
 
         // MACs seen so far this sweep (normalized upper-case -> IP). Used to
@@ -152,6 +157,40 @@ export class DeviceStore {
                     // the device we just moved.
                     continue;
                 }
+
+                // A durable row can exist without being in the in-memory map:
+                // group memberships added after boot create never-scanned
+                // placeholders directly in SQLite (ensurePlaceholderDevice
+                // writes behind the store's back). Adopt that row instead of
+                // inserting a second one for the same IP — the insert would
+                // collide with devices.ip's UNIQUE constraint. The UUID and
+                // operator-declared fields survive; the sweep merely confirms
+                // what the operator already referenced.
+                const durable = this.persistence?.devices.get(device.ip);
+                if (durable) {
+                    if (device.hostname !== undefined && durable.hostname !== device.hostname) {
+                        durable.hostname = device.hostname;
+                    }
+                    if (device.mac) {
+                        durable.mac = device.mac;
+                        durable.vendor = device.vendor ?? lookupVendor(device.mac);
+                        durable.macLocal = isLocallyAdministered(device.mac);
+                    }
+                    durable.reachable = true;
+                    durable.connectionStatus = "online";
+                    if (!durable.firstSeen) durable.firstSeen = scannedAt; // the sweep is the first sighting
+                    durable.lastSeen = scannedAt;
+                    durable.lastScanSubnet = subnet;
+                    this.devices.set(durable.ip, durable);
+                    this.persistence?.devices.updateFromScan(durable, subnet);
+                    this.registerIdentities(durable, scannedAt, "scan");
+                    report.changedFields.push(`${durable.ip}:placeholder_adopted`);
+                    report.newlyReachable.push(durable.ip);
+                    const raised = this.raiseUnknownAlertIfUnclassified(durable, scannedAt);
+                    if (raised) report.alerts.push(raised);
+                    continue;
+                }
+
                 const record: DeviceRecord = {
                     ip: device.ip,
                     hostname: device.hostname ?? null,
@@ -179,6 +218,8 @@ export class DeviceStore {
                 if (ambiguityPeer) this.flagAmbiguity(record, ambiguityPeer, ambiguityReason, normMac, scannedAt);
                 report.added.push({ ip: device.ip, hostname: device.hostname ?? null, mac: device.mac ?? null });
                 report.newlyReachable.push(device.ip);
+                const raised = this.raiseUnknownAlertIfUnclassified(record, scannedAt);
+                if (raised) report.alerts.push(raised);
                 continue;
             }
 
@@ -293,6 +334,22 @@ export class DeviceStore {
         this.recordEvent(b, "ambiguity_detected", { ...evidence, peerIp: a.ip }, at);
     }
 
+    /**
+     * Lightweight unknown-device alert (commit M): when a device enters the
+     * registry through discovery and carries neither a category nor a trust
+     * assignment, surface it once. Router-sourced additions
+     * (mergeRouterClients) deliberately never raise — the operator asked for
+     * that listing explicitly. Dismissal is sticky: raising for a device that
+     * already has an alert (open or dismissed) is a no-op.
+     */
+    private raiseUnknownAlertIfUnclassified(record: DeviceRecord, at: string): AlertRecord | null {
+        const alerts = this.persistence?.alerts;
+        if (!alerts || record.category !== "unknown" || record.trusted) return null;
+        const deviceId = this.deviceIdOf(record);
+        if (!deviceId) return null;
+        return alerts.raiseUnknownDevice(deviceId, unknownDeviceMessage(record), at);
+    }
+
     /** Updates admin-managed metadata on a known device. */
     applyOverlay(record: DeviceRecord): void {
         const overlay = this.overlays.get(record.ip);
@@ -324,6 +381,17 @@ export class DeviceStore {
         // overlay for an IP with no row is a no-op here; it will be applied
         // when the device is first seen and inserted.)
         this.persistence?.devices.setAdminFields(ip, patch);
+
+        // Lightweight unknown-device alerts (commit M): once the device
+        // carries a category or a trust assignment, its open alert (if any)
+        // is dismissed. Overlay edits only ever dismiss — raising happens
+        // solely on genuine discovery (applyScan) — so an edit can never
+        // re-open an alert the operator already dismissed.
+        const alerts = this.persistence?.alerts;
+        if (alerts && !(record.category === "unknown" && !record.trusted)) {
+            const deviceId = this.deviceIdOf(record);
+            if (deviceId) alerts.dismissOpenForDevice(deviceId, nowIso());
+        }
     }
 
     getOverlayMap(): ReadonlyMap<string, DeviceOverlay> {
@@ -455,4 +523,17 @@ function statusFor(record: DeviceRecord): ConnectionStatus {
     if (record.reachable) return "online";
     // A device that has never been seen since its creation is offline too.
     return "offline";
+}
+
+/**
+ * Human-readable evidence snapshot for an unknown-device alert, taken when
+ * the alert is raised. The message freezes what discovery saw at that
+ * moment; the IP users are shown is resolved live from the device row, so
+ * a DHCP move never leaves an alert pointing at a stale address.
+ */
+function unknownDeviceMessage(record: DeviceRecord): string {
+    const parts = [record.ip];
+    if (record.hostname) parts.push(`hostname "${record.hostname.slice(0, 64)}"`);
+    if (record.mac) parts.push(`MAC ${record.mac}`);
+    return `Discovered ${parts.join(", ")} — no category or trust assignment yet`;
 }

@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 export type { DeviceEventKind, IdentityKind, ObservationSource };
 
 import type {
+  AlertRecord,
   AuditEntry,
   ConnectionStatus,
   DeviceCategory,
@@ -429,6 +430,108 @@ export class ServiceSeedRepo {
       name: row.name,
       description: row.description,
     }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Alerts (commit M, lightweight): one row per (kind, device), keyed by the
+// device UUID so an alert survives a DHCP move. Raise-once semantics:
+// INSERT OR IGNORE means re-discovery never duplicates — or re-opens — an
+// alert an operator already dismissed. Phase 5 grows the full
+// evidence/confidence/ack model; this stays deliberately small.
+// ---------------------------------------------------------------------------
+
+interface AlertRow {
+  id: number;
+  kind: string;
+  device_id: string;
+  device_ip: string;
+  message: string;
+  status: string;
+  created_at: string;
+  dismissed_at: string | null;
+}
+
+const ALERT_SELECT = `SELECT a.id, a.kind, a.device_id, d.ip AS device_ip, a.message, a.status,
+       a.created_at, a.dismissed_at
+FROM alerts a JOIN devices d ON d.id = a.device_id`;
+
+function rowToAlert(row: AlertRow): AlertRecord {
+  return {
+    id: row.id,
+    kind: row.kind as AlertRecord["kind"],
+    deviceId: row.device_id,
+    deviceIp: row.device_ip,
+    message: row.message,
+    status: row.status as AlertRecord["status"],
+    createdAt: row.created_at,
+    dismissedAt: row.dismissed_at,
+  };
+}
+
+export class AlertRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Raises the unknown-device alert for `deviceId` if none exists yet.
+   * Returns the new record, or null when an alert for that device already
+   * exists — open (nothing to do) or dismissed (sticky by design). The
+   * message is an evidence snapshot taken at raise time; the IP shown to
+   * users is resolved live via the join, so moves never stale it.
+   */
+  raiseUnknownDevice(deviceId: string, message: string, at: string): AlertRecord | null {
+    const result = this.db
+      .query("INSERT OR IGNORE INTO alerts (kind, device_id, message, status, created_at) VALUES ('unknown_device', ?, ?, 'open', ?)")
+      .run(deviceId, message, at);
+    if (result.changes === 0) return null;
+    return this.getByDeviceId(deviceId) ?? null;
+  }
+
+  /** The alert for a device, or undefined when it has none. */
+  getByDeviceId(deviceId: string): AlertRecord | undefined {
+    const row = this.db.query(`${ALERT_SELECT} WHERE a.device_id = ?`).get(deviceId) as AlertRow | null;
+    return row ? rowToAlert(row) : undefined;
+  }
+
+  /** The alert by id, or undefined — used by the dismiss route's 404 check. */
+  get(id: number): AlertRecord | undefined {
+    const row = this.db.query(`${ALERT_SELECT} WHERE a.id = ?`).get(id) as AlertRow | null;
+    return row ? rowToAlert(row) : undefined;
+  }
+
+  /** All alerts, open first (then newest), for the badge and the list view. */
+  list(): AlertRecord[] {
+    const rows = this.db
+      .query(`${ALERT_SELECT} ORDER BY (a.status = 'open') DESC, a.created_at DESC, a.id DESC`)
+      .all() as AlertRow[];
+    return rows.map(rowToAlert);
+  }
+
+  countOpen(): number {
+    const row = this.db.query("SELECT count(*) AS n FROM alerts WHERE status = 'open'").get() as { n: number };
+    return row.n;
+  }
+
+  /**
+   * Dismisses every OPEN alert for a device (called when the operator gives
+   * the device a category or trust). Dismissed rows stay as history; only
+   * open ones change. Returns how many were dismissed.
+   */
+  dismissOpenForDevice(deviceId: string, at: string): number {
+    const result = this.db
+      .query("UPDATE alerts SET status = 'dismissed', dismissed_at = ? WHERE device_id = ? AND status = 'open'")
+      .run(at, deviceId);
+    return result.changes;
+  }
+
+  /** Dismisses one alert by id; false when it does not exist. Idempotent:
+   *  dismissing an already-dismissed alert is a no-op (still returns true
+   *  only when this call actually changed the row). */
+  dismissById(id: number, at: string): boolean {
+    const result = this.db
+      .query("UPDATE alerts SET status = 'dismissed', dismissed_at = ? WHERE id = ? AND status = 'open'")
+      .run(at, id);
+    return result.changes > 0;
   }
 }
 

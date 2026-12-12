@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
 import { importJsonState } from "../src/db/importer";
 import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
 
@@ -54,16 +54,16 @@ describe("migrations", () => {
     test("a fresh database gets the full schema (Phases 1–2), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(4);
+        expect(applied).toBe(5);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(4);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4]);
+        expect(ledger).toHaveLength(5);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
@@ -129,7 +129,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // only 004 remains
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 004 + 005 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -186,6 +186,109 @@ describe("Categories & service seeds (commit L)", () => {
         expect(() => db.query("INSERT INTO service_seeds (port, protocol, name) VALUES (1, 'icmp', 'x')").run()).toThrow();
         // Seeds touch no device data: the registry is untouched by seeding.
         expect((db.query("SELECT count(*) AS n FROM devices").get() as { n: number }).n).toBe(0);
+    });
+});
+
+describe("AlertRepo (commit M)", () => {
+    function seedDevice(db: Database, ip: string): string {
+        new DeviceRepo(db).insert(device(ip));
+        return new DeviceRepo(db).idForIp(ip)!;
+    }
+
+    test("raiseUnknownDevice raises once; re-raising is a no-op", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const deviceId = seedDevice(db, "10.0.0.5");
+
+        const raised = alerts.raiseUnknownDevice(deviceId, "Discovered 10.0.0.5", "2026-01-01T00:00:00.000Z");
+        expect(raised).not.toBeNull();
+        expect(raised?.kind).toBe("unknown_device");
+        expect(raised?.status).toBe("open");
+        expect(raised?.deviceIp).toBe("10.0.0.5");
+
+        // Raise-once: a second discovery of the same device changes nothing.
+        expect(alerts.raiseUnknownDevice(deviceId, "again", "2026-01-02T00:00:00.000Z")).toBeNull();
+        expect((db.query("SELECT count(*) AS n FROM alerts").get() as { n: number }).n).toBe(1);
+    });
+
+    test("dismissal is sticky — re-discovery never re-opens a dismissed alert", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const deviceId = seedDevice(db, "10.0.0.5");
+        alerts.raiseUnknownDevice(deviceId, "m", "2026-01-01T00:00:00.000Z");
+
+        expect(alerts.dismissById(1, "2026-01-02T00:00:00.000Z")).toBe(true);
+        expect(alerts.get(1)?.status).toBe("dismissed");
+        expect(alerts.get(1)?.dismissedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        // A later sweep discovering the same device must not resurrect it.
+        expect(alerts.raiseUnknownDevice(deviceId, "again", "2026-01-03T00:00:00.000Z")).toBeNull();
+        expect(alerts.get(1)?.status).toBe("dismissed");
+        // Idempotent re-dismiss: no error, nothing changed.
+        expect(alerts.dismissById(1, "2026-01-04T00:00:00.000Z")).toBe(false);
+        expect(alerts.get(1)?.dismissedAt).toBe("2026-01-02T00:00:00.000Z");
+    });
+
+    test("dismissOpenForDevice touches only open alerts and reports the count", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const idA = seedDevice(db, "10.0.0.5");
+        const idB = seedDevice(db, "10.0.0.6");
+        alerts.raiseUnknownDevice(idA, "a", "2026-01-01T00:00:00.000Z");
+        alerts.raiseUnknownDevice(idB, "b", "2026-01-01T00:00:00.000Z");
+        alerts.dismissById(2, "2026-01-02T00:00:00.000Z"); // B dismissed manually first
+
+        expect(alerts.dismissOpenForDevice(idB, "2026-01-03T00:00:00.000Z")).toBe(0); // already dismissed
+        expect(alerts.dismissOpenForDevice(idA, "2026-01-03T00:00:00.000Z")).toBe(1);
+        expect(alerts.countOpen()).toBe(0);
+        // Dismissed rows stay as history — neither vanishes.
+        expect(alerts.list()).toHaveLength(2);
+    });
+
+    test("the alert follows the device UUID across an IP move (IP resolved live)", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        const alerts = new AlertRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const deviceId = devices.idForIp("10.0.0.5")!;
+        alerts.raiseUnknownDevice(deviceId, "Discovered 10.0.0.5", "2026-01-01T00:00:00.000Z");
+
+        devices.moveIp("10.0.0.5", "10.0.0.9"); // DHCP move
+        expect(alerts.getByDeviceId(deviceId)?.deviceIp).toBe("10.0.0.9"); // never stale
+        expect(alerts.list()[0].deviceIp).toBe("10.0.0.9");
+    });
+
+    test("deleting a device cascades its alerts away", () => {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        const alerts = new AlertRepo(db);
+        devices.insert(device("10.0.0.5"));
+        const deviceId = devices.idForIp("10.0.0.5")!;
+        alerts.raiseUnknownDevice(deviceId, "m", "2026-01-01T00:00:00.000Z");
+
+        db.query("DELETE FROM devices WHERE ip = '10.0.0.5'").run();
+        expect((db.query("SELECT count(*) AS n FROM alerts").get() as { n: number }).n).toBe(0);
+    });
+
+    test("list puts open alerts first, dismissed kept as history", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const idA = seedDevice(db, "10.0.0.5");
+        const idB = seedDevice(db, "10.0.0.6");
+        alerts.raiseUnknownDevice(idA, "a", "2026-01-01T00:00:00.000Z");
+        alerts.raiseUnknownDevice(idB, "b", "2026-01-01T00:00:00.000Z");
+        alerts.dismissById(1, "2026-01-02T00:00:00.000Z"); // A dismissed
+
+        const listed = alerts.list();
+        expect(listed.map((a) => a.status)).toEqual(["open", "dismissed"]);
+    });
+
+    test("kind is a closed vocabulary today; unknown kinds are schema errors", () => {
+        const db = freshDb();
+        const deviceId = seedDevice(db, "10.0.0.5");
+        expect(() =>
+            db.query("INSERT INTO alerts (kind, device_id, message, status, created_at) VALUES ('suspicious', ?, 'x', 'open', 't')").run(deviceId),
+        ).toThrow();
     });
 });
 
@@ -366,7 +469,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 003 + 004 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(3); // 003 + 004 + 005 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([
