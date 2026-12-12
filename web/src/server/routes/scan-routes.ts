@@ -1,4 +1,5 @@
 import type { DiscoverResult } from "../../shared/types";
+import { EngineError } from "../../services/engine-client";
 import type { AppContext } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody, validatedInterval, validatedSubnet, validatedTimeout, validatedPortList } from "./http";
 
@@ -20,9 +21,9 @@ export function deriveDefaultSubnet(info: { interfaces: Array<{ address?: string
     return null;
 }
 
-/** GET /api/info — host networking facts straight from the Rust CLI. */
+/** GET /api/info — host networking facts from the engine's interface probe. */
 export async function handleInfo(ctx: AppContext): Promise<Response> {
-    return jsonResponse(await ctx.cli.info());
+    return jsonResponse(await ctx.engine.info());
 }
 
 /** POST /api/discover — one synchronous discovery sweep (auth required). */
@@ -32,15 +33,15 @@ export async function handleDiscover(request: Request, ctx: AppContext): Promise
     if (body.subnet !== undefined && body.subnet !== null) {
         subnet = validatedSubnet(body.subnet);
     } else {
-        // No explicit target: derive one from the host's own interfaces so a
-        // first-time user can scan "their" network with one click.
-        const info = await ctx.cli.info();
+        // No explicit target: derive one from the engine's view of the host's
+        // own interfaces so a first-time user can scan "their" network in one click.
+        const info = await ctx.engine.info();
         const derived = deriveDefaultSubnet(info);
         if (!derived) badRequest("subnet required (could not derive it from local interfaces); e.g. 192.168.1.0/24");
         subnet = derived;
     }
     const timeoutSeconds = validatedTimeout(body.timeout, 1);
-    const result: DiscoverResult = await ctx.cli.discover(subnet, timeoutSeconds, ctx.config.historyPath);
+    const result: DiscoverResult = await ctx.engine.discover(subnet, timeoutSeconds);
     const report = ctx.store.applyScan(result.subnet, result.scanned_at, result.devices);
     ctx.hub.broadcast("scan", report);
     return jsonResponse(result);
@@ -62,7 +63,7 @@ export async function handlePorts(request: Request, ctx: AppContext): Promise<Re
     } else {
         ports = validatedPortList(body.ports); // comma-separated string, validated above
     }
-    const result = await ctx.cli.ports({
+    const result = await ctx.engine.ports({
         host,
         ports,
         timeoutSeconds: validatedTimeout(body.timeout, 1),
@@ -105,24 +106,27 @@ interface WatchStartBody {
     timeout?: unknown;
 }
 
-/** POST /api/watch/start|pause|resume|stop — lifecycle control. */
+/** POST /api/watch/start|pause|resume|stop — lifecycle control, forwarded to
+ *  the engine's resident watch scheduler. */
 export async function handleWatchAction(action: string, request: Request, ctx: AppContext): Promise<Response> {
     if (action === "start") {
         const body = await parseBody(request).catch((): WatchStartBody => ({}));
         try {
-            ctx.watch.start(
+            await ctx.watch.start(
                 typeof body.subnet === "string" && body.subnet.trim() !== "" ? validatedSubnet(body.subnet) : undefined,
                 { intervalSeconds: validatedInterval(body.intervalSeconds, 30), timeoutSeconds: validatedTimeout(body.timeout, 1) },
             );
         } catch (error) {
-            if (error instanceof HttpError) throw error;
+            // Local validation refusals are 400s; engine-side failures
+            // (unreachable, rejected token, engine 5xx) map through the
+            // central error handler instead of masquerading as bad input.
+            if (error instanceof HttpError || error instanceof EngineError) throw error;
             badRequest((error as Error).message);
         }
-    } else if (action === "pause") ctx.watch.pause();
-    else if (action === "resume") ctx.watch.resume();
-    else if (action === "stop") {
-        ctx.watch.stop();
-    } else {
+    } else if (action === "pause") await ctx.watch.pause();
+    else if (action === "resume") await ctx.watch.resume();
+    else if (action === "stop") await ctx.watch.stop();
+    else {
         throw new HttpError(404, "not_found", `unknown watch action '${action}'`);
     }
     return jsonResponse(ctx.watch.status());

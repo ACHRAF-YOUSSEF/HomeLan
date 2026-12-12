@@ -1,6 +1,6 @@
 import type { ApiErrorCode } from "../../shared/types";
 import { RouterError } from "../../router-integrations/types";
-import { RustCliError } from "../../services/rust-cli";
+import { EngineError } from "../../services/engine-client";
 
 /** Well-formed JSON response with the right status. */
 export function jsonResponse(body: unknown, status = 200): Response {
@@ -43,11 +43,21 @@ export function toErrorResponse(error: unknown): Response {
       : 500;
     return jsonResponse({ error: { code: mapRouterCode(error.code), message: error.message } }, status);
   }
-  if (error instanceof RustCliError) {
-    return jsonResponse(
-      { error: { code: "internal", message: `Rust CLI failure: ${error.message}` } },
-      502,
-    );
+  if (error instanceof EngineError) {
+    // Engine-side validation failures are client errors end to end — the
+    // dashboard passes them through as 400s.
+    if (error.kind === "http" && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 401) {
+      return jsonResponse({ error: { code: "bad_request", message: `engine: ${error.message}` } }, 400);
+    }
+    // Unconfigured / unreachable / rejected token / malformed / 5xx: the
+    // scanning backend is simply not there right now.
+    const message =
+      error.kind === "unconfigured"
+        ? error.message
+        : error.status === 401
+          ? "engine rejected the dashboard token — check HOMELAN_ENGINE_TOKEN"
+          : `engine failure: ${error.message}`;
+    return jsonResponse({ error: { code: "engine_unreachable", message } }, 503);
   }
   console.error("[api] unhandled error:", error);
   return jsonResponse({ error: { code: "internal", message: "Internal server error" } }, 500);

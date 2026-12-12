@@ -8,7 +8,7 @@ import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
 import { AuditRepo, DeviceRepo, GroupRepo, ScanRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
-import { RustCli } from "../services/rust-cli";
+import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
 import { ControlService } from "../services/control-service";
@@ -52,7 +52,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const store = new DeviceStore(undefined, { devices: new DeviceRepo(db), scans: new ScanRepo(db) });
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
-    const cli = new RustCli(config.rustBin);
+    const engine = new EngineClient({ url: config.engineUrl, token: config.engineToken });
     const hub = new EventHub();
     const audit = new AuditRepo(db);
 
@@ -63,10 +63,9 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const bootstrapped = await auth.bootstrapAdmin(config.adminPassword, config.adminPasswordGenerated);
 
     const watch = new WatchManager({
-        cli,
+        engine,
         store,
         broadcast: (type, payload) => hub.broadcast(type as never, payload),
-        historyPath: config.historyPath,
     });
 
     const routerManager = new RouterManager(join(config.dataDir, "router.json"), (status) => hub.broadcast("router_status", status));
@@ -90,7 +89,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, cli, store, groups, scans, audit, hub, auth, session: null, watch, routerManager, control, schedules },
+        ctx: { config, engine, store, groups, scans, audit, hub, auth, session: null, watch, routerManager, control, schedules },
         bootstrapped,
     };
 }
@@ -99,10 +98,10 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
 let lastGatewayIp: string | null = null;
 async function refreshGateway(ctx: AppContext): Promise<void> {
     try {
-        const info = await ctx.cli.info();
+        const info = await ctx.engine.info();
         if (info.gateway?.address) lastGatewayIp = info.gateway.address;
     } catch {
-        // CLI unavailable: keep the previous value rather than unprotecting.
+        // Engine unavailable: keep the previous value rather than unprotecting.
     }
 }
 
@@ -277,6 +276,16 @@ export const server = Bun.serve({
 });
 
 console.log(`[portwatch] dashboard http://localhost:${server.port}`);
+if (ctx.engine.configured) {
+    console.log(`[portwatch] engine command API ${ctx.config.engineUrl}`);
+} else {
+    console.warn(
+        "[portwatch] engine NOT configured — set HOMELAN_ENGINE_URL and HOMELAN_ENGINE_TOKEN (>=16 chars); scanning and watch will fail until then",
+    );
+}
+// Adopt the engine's resident watch state (it survives dashboard restarts);
+// the bridge then polls it and folds new scans into the store.
+ctx.watch.attach();
 if (bootstrapped) {
     if (ctx.config.adminPasswordGenerated) {
         console.log(`[portwatch] created initial admin user; generated password (not stored): ${ctx.config.adminPassword}`);
@@ -289,7 +298,9 @@ if (bootstrapped) {
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
-        ctx.watch.stop();
+        // Detach the bridge only: the engine's watch is resident and must
+        // outlive the dashboard (the old CLI process did not).
+        ctx.watch.detach();
         server.stop(true);
         process.exit(0);
     });

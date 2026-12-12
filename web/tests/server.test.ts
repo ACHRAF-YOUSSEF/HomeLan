@@ -42,7 +42,7 @@ function spawnServer(onPort: number, onDataDir: string, env: Record<string, stri
     const logFile = join(tmpdir(), `pw-server-${onPort}-${Date.now()}.log`);
     const fd = openSync(logFile, "w");
     const spawned = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "server", "main.ts")], {
-        env: { ...process.env, PORT: String(onPort), PORTWATCH_DATA_DIR: onDataDir, PORTWATCH_HISTORY: join(tmpdir(), `pw-history-${onPort}.json`), ...env },
+        env: { ...process.env, PORT: String(onPort), PORTWATCH_DATA_DIR: onDataDir, ...env },
         stdout: fd,
         stderr: fd,
     });
@@ -70,9 +70,10 @@ afterAll(() => {
 
 describe("HTTP surface", () => {
     test("health is public and reports runtime facts", async () => {
-        const health = await (await fetch(`${base}/api/health`)).json() as { ok: boolean; rustBin: string };
+        const health = await (await fetch(`${base}/api/health`)).json() as { ok: boolean; engineConfigured: boolean; watchPhase: string };
         expect(health.ok).toBe(true);
-        expect(health.rustBin).toBeTruthy();
+        expect(typeof health.engineConfigured).toBe("boolean");
+        expect(["stopped", "running", "paused"]).toContain(health.watchPhase);
     });
 
     test("protected endpoints reject anonymous callers with 401", async () => {

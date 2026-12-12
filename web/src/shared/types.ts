@@ -329,6 +329,8 @@ export type ApiErrorCode =
   | "conflict"
   | "unsupported_operation"
   | "router_unreachable"
+  // The engine command API is not configured or not answering (503).
+  | "engine_unreachable"
   | "internal";
 
 export class ApiError extends Error {

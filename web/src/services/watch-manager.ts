@@ -1,19 +1,23 @@
 import type { WatchPhase, WatchStatus } from "../shared/types";
 import type { DeviceStore } from "./device-store";
-import type { RustCli } from "./rust-cli";
+import type { EngineClient, EngineWatchStatus } from "./engine-client";
 
 export const MIN_INTERVAL_S = 0.5;
 export const MAX_INTERVAL_S = 3_600;
 export const MIN_TIMEOUT_S = 0.05;
 export const MAX_TIMEOUT_S = 60;
-/** Mirrors the Rust CLI guard: refuse blocks bigger than this before spawning. */
+/** Mirrors the engine's guard: refuse blocks bigger than this before asking. */
 const MAX_USABLE_ADDRESSES = 65_536;
+/** How often the bridge re-reads the engine's watch state. 1 s keeps the
+ *  dashboard live without meaningfully loading a LAN service. */
+const DEFAULT_POLL_INTERVAL_MS = 1_000;
 
 export interface WatchManagerDeps {
-  cli: RustCli;
+  engine: EngineClient;
   store: DeviceStore;
   broadcast: (type: "scan" | "watch_state", payload: unknown) => void;
-  historyPath?: string;
+  /** Test hook: shorter poll interval so tests do not wait a full second. */
+  pollIntervalMs?: number;
 }
 
 /** Parses a CIDR into [address, prefix], returning null for malformed input. */
@@ -26,17 +30,25 @@ export function parseCidr(subnet: string): { address: string; prefix: number } |
   return { address: match[1], prefix };
 }
 
-/** Usable-address count with the same semantics as the Rust engine's guard. */
+/** Usable-address count with the same semantics as the engine's guard. */
 export function usableAddresses(prefix: number): number {
   return prefix >= 32 ? (prefix === 31 ? 2 : 1) : 2 ** (32 - prefix);
 }
 
 /**
- * Drives continuous discovery by repeatedly spawning the Rust CLI (the single
- * source of truth for scanning — no reimplementation here). Cycles overlap
- * never: each cycle awaits before the next is scheduled, and `cancel()` can
- * kill an in-flight scan process. A generation counter makes pause/stop race
- * conditions safe against already-scheduled callbacks.
+ * Bridge between the dashboard and the engine's resident watch scheduler.
+ *
+ * The engine owns the scan loop now — it survives dashboard restarts by
+ * design — so this class no longer drives scans itself. Its jobs:
+ *  - forward start/pause/resume/stop to the engine API;
+ *  - poll /v1/watch/status and adopt the engine's phase/parameters verbatim;
+ *  - fold each *new* engine scan into the SQLite-backed store exactly once
+ *    (deduped by `${subnet}|${scanned_at}`), broadcasting merge reports;
+ *  - surface engine failures honestly through lastError instead of faking
+ *    progress.
+ *
+ * A poll generation counter makes detach()/re-attach races safe against
+ * in-flight poll continuations.
  */
 export class WatchManager {
   private phase: WatchPhase = "stopped";
@@ -44,11 +56,20 @@ export class WatchManager {
   private intervalSeconds = 30;
   private timeoutSeconds = 1;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private generation = 0;
+  private pollGeneration = 0;
+  private detached = false;
   private lastScanAt: string | null = null;
   private lastError: string | null = null;
+  /** Dedupe key of the engine scan already folded into the store. */
+  private appliedScanKey: string | null = null;
+  /** Signature of the last broadcast status; suppresses per-poll noise. */
+  private lastEmittedSignature: string | null = null;
 
-  constructor(private readonly deps: WatchManagerDeps) {}
+  private readonly pollIntervalMs: number;
+
+  constructor(private readonly deps: WatchManagerDeps) {
+    this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  }
 
   status(): WatchStatus {
     return {
@@ -65,61 +86,115 @@ export class WatchManager {
     return this.phase === "running";
   }
 
-  start(subnet?: string, opts?: { intervalSeconds?: number; timeoutSeconds?: number }): void {
+  /**
+   * Starts (or restarts) the status-polling loop. Called once at dashboard
+   * startup; the first poll adopts whatever the engine's watch is already
+   * doing, so a resident engine watch is picked up after a dashboard restart.
+   */
+  attach(): void {
+    if (this.detached) return;
+    this.schedulePoll();
+  }
+
+  /**
+   * Shuts the bridge down without touching the engine: polling stops, but a
+   * running engine watch keeps running. Used on SIGTERM — the watch is meant
+   * to outlive the dashboard.
+   */
+  detach(): void {
+    this.detached = true;
+    this.pollGeneration++;
+    this.clearTimer();
+  }
+
+  async start(subnet?: string, opts?: { intervalSeconds?: number; timeoutSeconds?: number }): Promise<void> {
     const target = subnet ?? this.subnet;
     if (!target) throw new Error("watch requires a subnet");
     const cidr = parseCidr(target);
     if (!cidr) throw new Error(`invalid subnet: ${target}`);
     if (usableAddresses(cidr.prefix) > MAX_USABLE_ADDRESSES) {
-      // Same refusal semantics as the Rust CLI, enforced before spawning.
+      // Same refusal semantics as the engine, enforced before the round trip.
       throw new Error(
         `subnet ${target} exceeds the safety cap (${MAX_USABLE_ADDRESSES} usable addresses); refusing to scan`,
       );
     }
-    if (opts?.intervalSeconds !== undefined) {
-      if (!Number.isFinite(opts.intervalSeconds) || opts.intervalSeconds < MIN_INTERVAL_S || opts.intervalSeconds > MAX_INTERVAL_S) {
-        throw new Error(`interval must be between ${MIN_INTERVAL_S} and ${MAX_INTERVAL_S} seconds`);
-      }
-      this.intervalSeconds = opts.intervalSeconds;
+    // Local bounds mirror the engine's so refusals surface instantly; the
+    // engine re-validates (defence in depth).
+    const intervalSeconds = opts?.intervalSeconds ?? this.intervalSeconds;
+    const timeoutSeconds = opts?.timeoutSeconds ?? this.timeoutSeconds;
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds < MIN_INTERVAL_S || intervalSeconds > MAX_INTERVAL_S) {
+      throw new Error(`interval must be between ${MIN_INTERVAL_S} and ${MAX_INTERVAL_S} seconds`);
     }
-    if (opts?.timeoutSeconds !== undefined) {
-      if (!Number.isFinite(opts.timeoutSeconds) || opts.timeoutSeconds < MIN_TIMEOUT_S || opts.timeoutSeconds > MAX_TIMEOUT_S) {
-        throw new Error(`timeout must be between ${MIN_TIMEOUT_S} and ${MAX_TIMEOUT_S} seconds`);
-      }
-      this.timeoutSeconds = opts.timeoutSeconds;
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < MIN_TIMEOUT_S || timeoutSeconds > MAX_TIMEOUT_S) {
+      throw new Error(`timeout must be between ${MIN_TIMEOUT_S} and ${MAX_TIMEOUT_S} seconds`);
     }
 
-    this.subnet = target;
-    this.phase = "running";
-    this.lastError = null;
-    this.generation++;
-    this.emitStatus();
-    void this.runCycle(this.generation);
+    // Always send the full triple so a start without arguments keeps the
+    // previous configuration (the engine treats omitted fields as defaults).
+    const status = await this.deps.engine.watchStart({ subnet: target, intervalSeconds, timeoutSeconds });
+    this.applyEngineStatus(status);
   }
 
-  pause(): void {
-    if (this.phase !== "running") return;
-    this.phase = "paused";
+  async pause(): Promise<void> {
+    this.applyEngineStatus(await this.deps.engine.watchPause());
+  }
+
+  async resume(): Promise<void> {
+    this.applyEngineStatus(await this.deps.engine.watchResume());
+  }
+
+  async stop(): Promise<void> {
+    this.applyEngineStatus(await this.deps.engine.watchStop());
+  }
+
+  // -----------------------------------------------------------------------
+  // polling
+  // -----------------------------------------------------------------------
+
+  private schedulePoll(): void {
     this.clearTimer();
-    this.generation++; // any in-flight cycle's continuation is abandoned below
+    const generation = ++this.pollGeneration;
+    const loop = async (): Promise<void> => {
+      if (this.detached || generation !== this.pollGeneration) return;
+      await this.pollOnce();
+      if (this.detached || generation !== this.pollGeneration) return;
+      this.timer = setTimeout(() => void loop(), this.pollIntervalMs);
+    };
+    void loop();
+  }
+
+  private async pollOnce(): Promise<void> {
+    try {
+      this.applyEngineStatus(await this.deps.engine.watchStatus());
+    } catch (error) {
+      // Honest failure state: the last known phase stays visible and the
+      // error explains why nothing is updating. Never fake progress.
+      this.lastError = error instanceof Error ? error.message : String(error);
+      this.emitStatus();
+    }
+  }
+
+  /** Adopts the engine's snapshot verbatim, then ingests any new scan. */
+  private applyEngineStatus(status: EngineWatchStatus): void {
+    this.phase = status.phase;
+    this.subnet = status.subnet;
+    this.intervalSeconds = status.interval_seconds;
+    this.timeoutSeconds = status.timeout_seconds;
+    this.lastScanAt = status.last_scan_at;
+    this.lastError = status.last_error;
+    this.ingestLastScan(status);
     this.emitStatus();
   }
 
-  resume(): void {
-    if (this.phase !== "paused") return;
-    this.phase = "running";
-    this.generation++;
-    this.emitStatus();
-    void this.runCycle(this.generation);
-  }
-
-  stop(): void {
-    this.phase = "stopped";
-    this.clearTimer();
-    this.generation++;
-    // Process cancellation: kill any scan the CLI is currently running.
-    this.deps.cli.cancel();
-    this.emitStatus();
+  /** Folds the engine's newest scan into the store exactly once. */
+  private ingestLastScan(status: EngineWatchStatus): void {
+    const scan = status.last_scan;
+    if (!scan || status.subnet === null) return;
+    const key = `${status.subnet}|${scan.scanned_at}`;
+    if (key === this.appliedScanKey) return;
+    this.appliedScanKey = key;
+    const report = this.deps.store.applyScan(status.subnet, scan.scanned_at, scan.devices, "engine");
+    this.deps.broadcast("scan", report);
   }
 
   private clearTimer(): void {
@@ -127,28 +202,10 @@ export class WatchManager {
     this.timer = null;
   }
 
-  private async runCycle(generation: number): Promise<void> {
-    if (generation !== this.generation || this.phase !== "running" || !this.subnet) return;
-    try {
-      const result = await this.deps.cli.discover(this.subnet, this.timeoutSeconds, this.deps.historyPath);
-      if (generation !== this.generation || this.phase !== "running") return;
-
-      const report = this.deps.store.applyScan(this.subnet, result.scanned_at, result.devices);
-      this.lastScanAt = new Date().toISOString();
-      this.lastError = null;
-      this.deps.broadcast("scan", report);
-    } catch (error) {
-      if (generation !== this.generation || this.phase !== "running") return;
-      this.lastError = error instanceof Error ? error.message : String(error);
-      this.emitStatus();
-    }
-
-    // Schedule the next cycle regardless of outcome: transient failures must
-    // not kill monitoring, and errors surface through lastError + SSE.
-    this.timer = setTimeout(() => void this.runCycle(generation), this.intervalSeconds * 1000);
-  }
-
   private emitStatus(): void {
+    const signature = JSON.stringify(this.status());
+    if (signature === this.lastEmittedSignature) return;
+    this.lastEmittedSignature = signature;
     this.deps.broadcast("watch_state", this.status());
   }
 }

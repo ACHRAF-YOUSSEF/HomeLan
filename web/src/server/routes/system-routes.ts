@@ -42,14 +42,15 @@ export function handleAuthCheck(session: AuthSession | null): Response {
     });
 }
 
-/** GET /api/health — process + CLI reachability signal. */
+/** GET /api/health — process + engine reachability signal. */
 export async function handleHealth(ctx: AppContext): Promise<Response> {
-    // A failed CLI probe is not unhealthy per se, but it tells the UI that
-    // scanning will fail, so surface the binary path without spawning.
+    // Engine state is reported, not probed: a missing engine is not unhealthy
+    // per se, but it tells the UI that scanning will fail.
     return jsonResponse({
         ok: true,
         uptimeSec: Math.round(process.uptime()),
-        rustBin: ctx.config.rustBin,
+        engineConfigured: ctx.engine.configured,
+        engineUrl: ctx.config.engineUrl,
         watchPhase: ctx.watch.status().phase,
         routerConfigured: ctx.routerManager.configured,
         deviceCount: ctx.store.list().length,
