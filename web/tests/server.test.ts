@@ -293,6 +293,19 @@ describe("HTTP surface", () => {
         expect(history.history.map((entry) => entry.action)).toContain("deleted");
     });
 
+    test("the v1 envelope wraps the dns policies list (routes absent from BODY_SCHEMAS still pass through)", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+        // Policy routes are deliberately NOT in v1's zod schema map (the
+        // handlers validate manually to keep the 501 semantics); this proves
+        // they still dispatch through /api/v1 and get the {data} envelope.
+        const response = await fetch(`${base}/api/v1/dns/policies`, { headers });
+        expect(response.status).toBe(200);
+        const body = await response.json() as { data: { policies: unknown[]; revision: number; syncState: unknown } };
+        expect(Array.isArray(body.data.policies)).toBe(true);
+        expect(typeof body.data.revision).toBe("number");
+        expect("syncState" in body.data).toBe(true);
+    });
+
     test("a non-JSON body is a clean 400, not a crash", async () => {
         const response = await fetch(`${base}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{not json" });
         expect(response.status).toBe(400);
@@ -394,6 +407,13 @@ describe("RBAC", () => {
         // DNS policies are operational writes: viewer is out.
         const policyWrite = await fetch(`${rbacBase}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Nope", spec: { blockDomains: [], allowDomains: [] } }) });
         expect(policyWrite.status).toBe(403);
+
+        // The same gate holds through the v1 surface — reads are viewer-level
+        // (minRoleFor's GET rule fires first), writes stay operator-level.
+        const policyReadV1 = await fetch(`${rbacBase}/api/v1/dns/policies`, { headers });
+        expect(policyReadV1.status).toBe(200);
+        const policyWriteV1 = await fetch(`${rbacBase}/api/v1/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Nope", spec: { blockDomains: [], allowDomains: [] } }) });
+        expect(policyWriteV1.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {

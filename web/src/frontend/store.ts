@@ -1,7 +1,14 @@
 import type {
-    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, HistoryScan, NetworkInfo, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
+    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
+
+/** GET /api/v1/dns/policies payload: the store + its revision + sync state. */
+export interface DnsPolicyListState {
+    policies: PolicyRecord[];
+    revision: number;
+    syncState: DnsSyncStateRecord | null;
+}
 
 export interface AppState {
     token: string | null;
@@ -17,6 +24,10 @@ export interface AppState {
     services: ServiceSeed[];
     /** Unknown-device alerts (commit M); the open ones drive the nav badge. */
     alerts: AlertRecord[];
+    /** DNS instance status (Phase 3); null until the first fetch lands. */
+    dns: DnsStatus | null;
+    /** The authoritative DNS policy store (commit Q). */
+    dnsPolicies: DnsPolicyListState | null;
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -32,6 +43,8 @@ class Store {
         devices: [], groups: [], info: null, watch: null, router: null, audit: [], schedules: [], history: [],
         services: [],
         alerts: [],
+        dns: null,
+        dnsPolicies: null,
         liveConnected: false,
         lastScanReport: null,
     };
@@ -128,7 +141,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services, alerts] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -138,6 +151,8 @@ class Store {
             this.request<{ scans: HistoryScan[] }>("/api/v1/history?limit=30"),
             this.request<{ services: ServiceSeed[] }>("/api/v1/services"),
             this.request<{ alerts: AlertRecord[] }>("/api/v1/alerts"),
+            this.request<DnsStatus>("/api/v1/dns"),
+            this.request<DnsPolicyListState>("/api/v1/dns/policies"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -154,6 +169,8 @@ class Store {
         assign(history, (v) => { this.state.history = v.scans ?? []; });
         assign(services, (v) => { this.state.services = v.services ?? []; });
         assign(alerts, (v) => { this.state.alerts = v.alerts ?? []; });
+        assign(dns, (v) => { this.state.dns = v; });
+        assign(dnsPolicies, (v) => { this.state.dnsPolicies = v; });
 
         this.bootstrapped = true;
         this.notify();
@@ -237,6 +254,15 @@ class Store {
                 this.upsertAlert(frame.payload as AlertRecord);
                 this.notify({ type: "alert_updated" });
                 break;
+            case "dns_status":
+                this.state.dns = frame.payload as DnsStatus;
+                this.notify({ type: "dns_status" });
+                break;
+            case "dns_policies_changed":
+                // Policy mutations (and sync runs) broadcast this; pull the
+                // fresh store + revision so views never lag behind.
+                void this.refreshDnsPolicies();
+                break;
         }
     }
 
@@ -286,14 +312,34 @@ class Store {
         } catch { /* keep last known status */ }
     }
 
+    /** Pull DNS instance status (config saves/tests change it out-of-band). */
+    async refreshDns(): Promise<void> {
+        try {
+            this.state.dns = await this.request<DnsStatus>("/api/v1/dns");
+            this.notify({ type: "dns_status" });
+        } catch { /* keep last known status */ }
+    }
+
+    /** Pull the policy store + revision + sync state (commit Q). */
+    async refreshDnsPolicies(): Promise<void> {
+        try {
+            this.state.dnsPolicies = await this.request<DnsPolicyListState>("/api/v1/dns/policies");
+            this.notify({ type: "dns_policies" });
+        } catch { /* keep last known store */ }
+    }
+
     /** Re-pull server-side state after an SSE reconnect (missed broadcasts). */
     private async resyncLiveState(): Promise<void> {
-        const [router, watch] = await Promise.allSettled([
+        const [router, watch, dns, dnsPolicies] = await Promise.allSettled([
             this.request<RouterStatus & { config?: unknown }>("/api/v1/router"),
             this.request<WatchStatus>("/api/v1/watch"),
+            this.request<DnsStatus>("/api/v1/dns"),
+            this.request<DnsPolicyListState>("/api/v1/dns/policies"),
         ]);
         if (router.status === "fulfilled") this.state.router = router.value;
         if (watch.status === "fulfilled") this.state.watch = watch.value;
+        if (dns.status === "fulfilled") this.state.dns = dns.value;
+        if (dnsPolicies.status === "fulfilled") this.state.dnsPolicies = dnsPolicies.value;
         await this.refreshDevices();
         this.notify({ type: "resync" });
     }
