@@ -7,8 +7,11 @@
 //!
 //! Phase 4 adds passive packet capture (`capture`): metadata-only flow
 //! aggregation behind `/v1/capture/*` and `/v1/flows`, behind the same auth.
-//! Later phases add anomaly detection on top; nothing is ever persisted here.
+//! Phase 5 adds L2 anomaly detection (`anomaly`) on top of the capture
+//! session — ARP/DHCP suspicions behind `/v1/anomalies`; nothing is ever
+//! persisted here.
 
+pub mod anomaly;
 pub mod api;
 pub mod capture;
 pub mod config;

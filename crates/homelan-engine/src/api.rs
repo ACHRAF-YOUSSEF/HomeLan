@@ -75,6 +75,7 @@ pub async fn route(
         ("POST", "/v1/capture/start") => capture_start(state, body),
         ("POST", "/v1/capture/stop") => capture_stop(state),
         ("GET", "/v1/flows") => flows(state, query),
+        ("GET", "/v1/anomalies") => anomalies(state),
 
         // Known endpoints with the wrong verb, then everything else.
         (
@@ -82,7 +83,7 @@ pub async fn route(
             "/v1/health" | "/v1/interfaces" | "/v1/neighbors" | "/v1/scan" | "/v1/ports"
             | "/v1/watch/status" | "/v1/watch/start" | "/v1/watch/pause" | "/v1/watch/resume"
             | "/v1/watch/stop" | "/v1/capture/status" | "/v1/capture/start" | "/v1/capture/stop"
-            | "/v1/flows",
+            | "/v1/flows" | "/v1/anomalies",
         ) => error(
             405,
             "method_not_allowed",
@@ -455,6 +456,24 @@ fn flows(state: &Arc<ApiState>, query: Option<&str>) -> (u16, Value) {
             "flows": rows,
             "count": rows.len(),
             // The §18 visibility limits travel with the data itself.
+            "visibility_note": capture::VISIBILITY_NOTE,
+        }),
+    )
+}
+
+/// Anomaly findings from the current capture session (Phase 5). Every row
+/// is a heuristic suspicion carrying a confidence label — the engine never
+/// claims a confirmed attack (audit §14.8) — and the §18 visibility note
+/// travels with the data, since what the detectors can see is bounded by
+/// what the capture can see.
+fn anomalies(state: &Arc<ApiState>) -> (u16, Value) {
+    let rows = state.capture.anomalies();
+    let count = rows.len();
+    (
+        200,
+        json!({
+            "anomalies": rows,
+            "count": count,
             "visibility_note": capture::VISIBILITY_NOTE,
         }),
     )

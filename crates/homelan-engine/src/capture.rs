@@ -30,6 +30,7 @@ use pnet_datalink::{Channel, Config, DataLinkReceiver};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::anomaly::{self, AnomalyOut, AnomalyTracker};
 use portwatch_core::time::unix_to_rfc3339;
 
 /// Hard cap on aggregated flows. Past this, the flow with the oldest
@@ -634,6 +635,9 @@ pub struct CaptureStatus {
 /// bounded flow table both feed and read from. Never persists anything.
 pub struct CaptureService {
     flows: Arc<Mutex<FlowTable>>,
+    /// L2 anomaly ring (Phase 5), fed by the same aggregator thread.
+    /// Bounded and in-memory only — the engine never persists.
+    anomalies: Arc<Mutex<AnomalyTracker>>,
     stop: Arc<AtomicBool>,
     running: AtomicBool,
     interface: Mutex<Option<String>>,
@@ -652,6 +656,7 @@ impl CaptureService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             flows: Arc::new(Mutex::new(FlowTable::new())),
+            anomalies: Arc::new(Mutex::new(AnomalyTracker::new())),
             stop: Arc::new(AtomicBool::new(false)),
             running: AtomicBool::new(false),
             interface: Mutex::new(None),
@@ -698,8 +703,10 @@ impl CaptureService {
         let source = PnetFrameSource::open(&iface)
             .map_err(|e| format!("cannot open capture channel on `{iface}`: {e}"))?;
 
-        // Fresh session state: new table, zeroed counters.
+        // Fresh session state: new flow table and anomaly ring, zeroed
+        // counters. Nothing carries over from a previous session.
         *lock(&self.flows) = FlowTable::new();
+        *lock(&self.anomalies) = AnomalyTracker::new();
         self.frames_seen.store(0, Ordering::Relaxed);
         self.frames_dropped.store(0, Ordering::Relaxed);
         self.parse_errors.store(0, Ordering::Relaxed);
@@ -722,9 +729,15 @@ impl CaptureService {
                     match source.read_frame(&mut buf) {
                         Ok(len) => {
                             seen.fetch_add(1, Ordering::Relaxed);
+                            // L2 identity for the anomaly detectors — pulled
+                            // here, on the reader, so the channel only ever
+                            // carries small values. Under aggregator
+                            // backpressure a frame is dropped as a whole,
+                            // flows and observations together, and counted.
+                            let observation = anomaly::extract(&buf[..len]);
                             match parse_frame(&buf[..len]) {
                                 Some(meta) => {
-                                    if tx.try_send((meta, now_ms())).is_err() {
+                                    if tx.try_send((meta, observation, now_ms())).is_err() {
                                         // Aggregator behind: drop and count.
                                         dropped.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -745,13 +758,17 @@ impl CaptureService {
             .map_err(|e| format!("cannot spawn capture reader: {e}"))?;
 
         let flows = Arc::clone(&self.flows);
+        let anomalies = Arc::clone(&self.anomalies);
         let aggregator = std::thread::Builder::new()
             .name("homelan-capture-aggregator".to_string())
             .spawn(move || {
                 // `blocking_recv` is for threads outside the tokio runtime;
                 // it ends with `None` when the reader's sender drops.
-                while let Some((meta, ts)) = rx.blocking_recv() {
+                while let Some((meta, observation, ts)) = rx.blocking_recv() {
                     lock(&flows).record(&meta, ts);
+                    if let Some(observation) = observation {
+                        lock(&anomalies).record(&observation, ts);
+                    }
                 }
             });
 
@@ -818,6 +835,14 @@ impl CaptureService {
     pub fn flows(&self, since_ms: Option<u64>, limit: usize) -> Vec<FlowOut> {
         let host_ip = *lock(&self.host_ip);
         lock(&self.flows).snapshot(host_ip, since_ms, limit)
+    }
+
+    /// Anomaly findings for `/v1/anomalies`, oldest first, bounded by
+    /// `anomaly::MAX_ANOMALIES`. Every row is a suspicion carrying a
+    /// confidence label — never a confirmed-attack claim (audit §14.8).
+    #[must_use]
+    pub fn anomalies(&self) -> Vec<AnomalyOut> {
+        lock(&self.anomalies).snapshot()
     }
 }
 

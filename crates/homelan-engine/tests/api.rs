@@ -444,3 +444,26 @@ async fn capture_endpoints_reject_wrong_methods() {
     let wrong_flows = post(addr, "/v1/flows", "{}").await;
     assert_eq!(wrong_flows.status, 405);
 }
+
+#[tokio::test]
+async fn anomalies_serves_suspicions_with_the_visibility_note() {
+    let addr = spawn_server().await;
+
+    // A fresh engine has no capture session: the ring is empty and the
+    // response says so honestly — no findings, no invented detections.
+    let ok = get(addr, "/v1/anomalies").await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body["anomalies"], Value::Array(Vec::new()));
+    assert_eq!(ok.body["count"], 0);
+    let note = ok.body["visibility_note"]
+        .as_str()
+        .expect("visibility note");
+    assert!(note.contains("switched LAN"));
+
+    // Auth-gated and GET-only, like every other endpoint.
+    let unauthorized = call(addr, None, "GET", "/v1/anomalies", None, &[]).await;
+    assert_eq!(unauthorized.status, 401);
+
+    let wrong_method = post(addr, "/v1/anomalies", "{}").await;
+    assert_eq!(wrong_method.status, 405);
+}
