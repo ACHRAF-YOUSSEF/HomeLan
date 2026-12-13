@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 # Homelan engine — Rust command API + resident watch loop.
 # Multi-stage: build with cargo (alpine → musl static binary), ship the
-# binary alone. The engine needs no capabilities (plain TCP/UDP sockets,
-# no raw packets) and never persists anything, so the runtime is minimal.
+# binary alone. The engine needs exactly one capability (NET_RAW, added in
+# compose.yaml per audit §10) for the Phase 4 capture module; everything else
+# stays dropped. It never persists anything, so the runtime is minimal.
 # Pin image digests at release time (audit §9); tags below are the floor.
 
 FROM rust:1.99-alpine AS build

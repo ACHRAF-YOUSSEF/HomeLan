@@ -12,6 +12,8 @@ name = "homelan-engine"
 path = "src/main.rs"
 
 [dependencies]
+etherparse = "0.21.1"
+pnet_datalink = "0.35.0"
 portwatch-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

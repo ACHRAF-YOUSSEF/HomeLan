@@ -315,3 +315,132 @@ async fn raw_call(addr: SocketAddr, raw: &str) -> Reply {
         body: serde_json::from_str(payload).expect("JSON body"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// capture endpoints (Phase 4)
+//
+// None of these need CAP_NET_RAW: they exercise the honest-failure paths
+// (unknown interface, wrong verb, idle status) and the query validation of
+// /v1/flows. A successful real capture is verified manually on the LAN, not
+// faked here.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capture_status_is_honest_when_idle() {
+    let addr = spawn_server().await;
+
+    // Auth first: the capture API is no more open than the rest.
+    let unauthenticated = call(addr, None, "GET", "/v1/capture/status", None, &[]).await;
+    assert_eq!(unauthenticated.status, 401);
+
+    let reply = get(addr, "/v1/capture/status").await;
+    assert_eq!(reply.status, 200);
+    let status = &reply.body["status"];
+    assert_eq!(status["running"], false);
+    assert!(status["interface"].is_null());
+    assert_eq!(status["frames_seen"], 0);
+    assert_eq!(status["frames_dropped"], 0);
+    assert_eq!(status["parse_errors"], 0);
+    assert_eq!(status["flows"], 0);
+    // The §18 visibility limits travel with the status itself.
+    assert!(status["visibility_note"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn capture_start_with_unknown_interface_fails_honestly() {
+    let addr = spawn_server().await;
+
+    let reply = post(
+        addr,
+        "/v1/capture/start",
+        r#"{"interface":"no-such-interface-xyz"}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 500);
+    assert_eq!(error_code(&reply), "capture_failed");
+    let message = reply.body["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("no-such-interface-xyz"),
+        "error must name the interface: {message}"
+    );
+
+    // And the failure left nothing running.
+    let status = get(addr, "/v1/capture/status").await;
+    assert_eq!(status.body["status"]["running"], false);
+}
+
+#[tokio::test]
+async fn capture_start_rejects_unknown_fields() {
+    let addr = spawn_server().await;
+
+    let reply = post(
+        addr,
+        "/v1/capture/start",
+        r#"{"interface":"eth0","promisc":true}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(error_code(&reply), "invalid_json");
+}
+
+#[tokio::test]
+async fn capture_stop_without_a_session_is_a_client_error() {
+    let addr = spawn_server().await;
+
+    let reply = post(addr, "/v1/capture/stop", "{}").await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(error_code(&reply), "invalid_capture_request");
+}
+
+#[tokio::test]
+async fn flows_serves_the_visibility_note_and_validates_params() {
+    let addr = spawn_server().await;
+
+    // Idle capture: an empty table, but the note is always present.
+    let reply = get(addr, "/v1/flows").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["count"], 0);
+    assert!(
+        reply.body["flows"]
+            .as_array()
+            .expect("flows array")
+            .is_empty()
+    );
+    assert!(reply.body["visibility_note"].as_str().is_some());
+
+    // A valid `since` parses and returns the same honest empty shape.
+    let reply = get(addr, "/v1/flows?since=2024-02-29T12:00:00Z&limit=10").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["count"], 0);
+
+    // Malformed parameters are refused, never guessed at.
+    let bad_since = get(addr, "/v1/flows?since=yesterday").await;
+    assert_eq!(bad_since.status, 400);
+    assert_eq!(error_code(&bad_since), "invalid_since");
+
+    let bad_limit = get(addr, "/v1/flows?limit=0").await;
+    assert_eq!(bad_limit.status, 400);
+    assert_eq!(error_code(&bad_limit), "invalid_limit");
+
+    let huge_limit = get(addr, "/v1/flows?limit=5001").await;
+    assert_eq!(huge_limit.status, 400);
+    assert_eq!(error_code(&huge_limit), "invalid_limit");
+
+    let garbage_limit = get(addr, "/v1/flows?limit=lots").await;
+    assert_eq!(garbage_limit.status, 400);
+    assert_eq!(error_code(&garbage_limit), "invalid_limit");
+}
+
+#[tokio::test]
+async fn capture_endpoints_reject_wrong_methods() {
+    let addr = spawn_server().await;
+
+    let wrong_status = call(addr, Some(TOKEN), "DELETE", "/v1/capture/status", None, &[]).await;
+    assert_eq!(wrong_status.status, 405);
+
+    let wrong_start = call(addr, Some(TOKEN), "GET", "/v1/capture/start", None, &[]).await;
+    assert_eq!(wrong_start.status, 405);
+
+    let wrong_flows = post(addr, "/v1/flows", "{}").await;
+    assert_eq!(wrong_flows.status, 405);
+}

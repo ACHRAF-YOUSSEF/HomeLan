@@ -39,6 +39,8 @@ async fn main() -> ExitCode {
         config.port
     );
 
+    // `serve` takes ownership; the shutdown arm needs its own handle.
+    let shutdown_state = Arc::clone(&state);
     tokio::select! {
         result = server::serve(listener, state) => {
             if let Err(err) = result {
@@ -49,6 +51,11 @@ async fn main() -> ExitCode {
         }
         _ = tokio::signal::ctrl_c() => {
             println!("homelan-engine: shutdown signal received, stopping");
+            // End any capture session cleanly: threads join, counters stay
+            // in memory only — there is nothing to flush.
+            if let Err(err) = shutdown_state.capture.stop() {
+                println!("homelan-engine: capture was not running ({err})");
+            }
             ExitCode::SUCCESS
         }
     }

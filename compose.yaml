@@ -12,6 +12,11 @@
 # no host PID, no NET_ADMIN, non-root uids (10001), all capabilities dropped,
 # read-only root filesystems, secrets only via .env (gitignored), image tags
 # pinned here (pin digests at release time).
+#
+# Single approved capability exception (audit §10): the engine gets NET_RAW —
+# and nothing else — so Phase 4 packet capture can read raw frames. It is
+# read-only at the kernel level (cannot craft or inject traffic), engine-only,
+# and never granted to the dashboard.
 
 name: homelan
 
@@ -46,6 +51,12 @@ services:
       - /tmp
     cap_drop:
       - ALL
+    # audit §10 single exception: NET_RAW lets the Phase 4 capture module read
+    # raw frames from the host network (network_mode: host above). It grants
+    # receive-only access — no crafting/injecting — and stays engine-only.
+    # Everything else remains dropped.
+    cap_add:
+      - NET_RAW
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
