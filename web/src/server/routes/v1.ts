@@ -100,6 +100,15 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
         })
         .strict(),
     "POST /router/diagnostics": z.object({ password: z.string().optional() }).strict(),
+    // Staged write workflow (commit AD): strict shapes at the boundary; the
+    // service re-validates targets, tokens and the gate at apply time.
+    "POST /router/writes/preview": z
+        .object({ ip: z.string().min(1).max(64), action: z.enum(["block", "unblock"]) })
+        .strict(),
+    "POST /router/writes/approve": z
+        .object({ token: z.string().min(1).max(128), approve: z.boolean() })
+        .strict(),
+    "POST /router/writes/apply": z.object({ token: z.string().min(1).max(128) }).strict(),
     // Capture control: interface is optional (absent = the engine's default
     // interface); anything else is rejected at the boundary.
     "POST /traffic/capture/start": z

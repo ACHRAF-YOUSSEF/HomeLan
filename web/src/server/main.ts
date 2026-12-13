@@ -18,6 +18,7 @@ import { DnsPolicyEngine } from "../services/dns-policy";
 import { FlowIngest } from "../services/flow-ingest";
 import { SecurityLoop } from "../services/security-loop";
 import { ControlService } from "../services/control-service";
+import { RouterWriteService } from "../services/router-write-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
 import type { AppContext } from "./routes/context";
@@ -157,8 +158,22 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
         getGatewayIp: () => lastGatewayIp,
     });
 
+    // Staged router-write workflow (commit AD): preview → approve → apply,
+    // with read-back verification and rollback. Disabled until every
+    // precondition holds (audit §17); execution goes through `control` so
+    // its invariants hold for every applied change.
+    const routerWrites = new RouterWriteService({
+        router: routerManager,
+        control,
+        store,
+        audit,
+        hub,
+        protectedIps: config.protectedIps,
+        getGatewayIp: () => lastGatewayIp,
+    });
+
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, schedules, announcements: announcementRepo },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, routerWrites, schedules, announcements: announcementRepo },
         bootstrapped,
     };
 }
@@ -280,6 +295,14 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "GET" && sub === "clients") return router.handleRouterClients(scoped);
             if (method === "POST" && sub === "diagnostics") return router.handleRouterDiagnostics(request, scoped);
             if (method === "POST" && sub === "sync-clients") return router.handleRouterSyncClients(scoped);
+            // Staged write workflow (commit AD): gate read is viewer-level via
+            // the GET rule; preview/approve/apply fall through to admin.
+            if (sub === "writes") {
+                if (method === "GET" && !segments[3]) return router.handleWriteGate(scoped);
+                if (method === "POST" && segments[3] === "preview") return router.handleWritePreview(request, scoped);
+                if (method === "POST" && segments[3] === "approve") return router.handleWriteApprove(request, scoped);
+                if (method === "POST" && segments[3] === "apply") return router.handleWriteApply(request, scoped);
+            }
             break;
         }
         case "bandwidth":

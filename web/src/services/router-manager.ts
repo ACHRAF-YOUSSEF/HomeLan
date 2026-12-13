@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { dirname } from "node:path";
 import type { RouterCapabilities, RouterClientInfo, RouterConfig, RouterConfigView, RouterDiagnosticsReport, RouterStatus, TrafficSample } from "../shared/types";
 import { createRouterProvider } from "../router-integrations/registry";
-import type { ControlTarget, RouterProvider } from "../router-integrations/types";
+import type { AccessStateSnapshot, ControlTarget, RouterProvider } from "../router-integrations/types";
 import { RouterError } from "../router-integrations/types";
 
 interface StoredConfig extends Omit<RouterConfig, "password"> {
@@ -34,6 +34,15 @@ export class RouterManager {
     private capabilities: RouterCapabilities | null = null;
     private lastError: string | null = null;
     private lastCheckedAt: string | null = null;
+    /**
+     * Most recent diagnostics run from THIS server session (in-memory only,
+     * never persisted). The staged write workflow (commit AD) reads it as an
+     * objective precondition: no authenticated, error-free run this session
+     * means no writes. Any configuration change clears it — evidence from a
+     * previous provider or configuration must not authorize writes to a new
+     * one.
+     */
+    private lastDiagnostics: RouterDiagnosticsReport | null = null;
 
     constructor(
         private readonly storePath: string,
@@ -82,6 +91,7 @@ export class RouterManager {
         this.config = stored;
         this.provider = createRouterProvider(stored);
         this.capabilities = null; // new provider → re-detect on next connect
+        this.lastDiagnostics = null; // new configuration → verification evidence must be re-established
         this.emitStatus();
     }
 
@@ -96,6 +106,7 @@ export class RouterManager {
         this.provider = null;
         this.capabilities = null;
         this.lastError = null;
+        this.lastDiagnostics = null;
         this.emitStatus();
     }
 
@@ -202,6 +213,34 @@ export class RouterManager {
         if (!provider.diagnostics) {
             throw new RouterError("unsupported_operation", "the configured router provider does not offer a diagnostics report");
         }
-        return provider.diagnostics(options);
+        const report = await provider.diagnostics(options);
+        this.lastDiagnostics = report; // retained for the write gate (commit AD)
+        return report;
+    }
+
+    /**
+     * The most recent diagnostics run from this server session, or null when
+     * none ran (or the configuration changed since). The write gate reads it;
+     * it is never persisted, so a restart simply requires a fresh run.
+     */
+    lastDiagnosticsReport(): RouterDiagnosticsReport | null {
+        return this.lastDiagnostics;
+    }
+
+    /**
+     * Read-back of the current access-control state, for verifying writes
+     * after the fact (commit AD). Throws `unsupported_operation` when no
+     * router is configured or the provider exposes no read-back — callers
+     * must report that honestly rather than claim verification.
+     */
+    async readAccessState(): Promise<AccessStateSnapshot> {
+        const provider = this.requireProvider();
+        if (!provider.readAccessState) {
+            throw new RouterError(
+                "unsupported_operation",
+                "the configured router provider does not expose an access-state read-back — verification stays honestly unavailable",
+            );
+        }
+        return provider.readAccessState();
     }
 }

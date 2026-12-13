@@ -541,6 +541,54 @@ export interface RouterStatus {
 }
 
 // ---------------------------------------------------------------------------
+// Router write path (Phase 6 commit AD): the staged, audited workflow
+// (preview → approve → apply → verify → rollback) required by audit §17.3.
+// ---------------------------------------------------------------------------
+
+/** Honest state of every precondition for a router write. */
+export interface RouterWriteGateState {
+  /** Provider-level opt-in (RouterConfig.enableFirewallControl), default off. */
+  firewallControl: boolean;
+  /** An authenticated, error-free diagnostics run happened this session. */
+  diagnosticsVerified: boolean;
+  /** True only when every precondition holds — writes are refused otherwise. */
+  ready: boolean;
+  /** Explicit reasons a write is not (yet) allowed; empty when ready. */
+  reasons: string[];
+  provider: string | null;
+  /** When the retained diagnostics run happened, if any. */
+  diagnosticsAt: string | null;
+}
+
+/** What a staged change would do — returned before anything is executed. */
+export interface RouterWritePreview {
+  token: string;
+  expiresAt: string;
+  ip: string;
+  device: { name: string | null; mac: string | null; category: string };
+  action: "block" | "unblock";
+  /** The planned change, stated in prose before any of it happens. */
+  plannedChange: string;
+  gate: RouterWriteGateState;
+  /** Reasons the change cannot be applied yet (mirror of gate.reasons). */
+  warnings: string[];
+}
+
+/** Outcome of an applied change, including verification and rollback. */
+export interface RouterWriteApplyResult {
+  /** True only when the control plane executed the change. */
+  executed: boolean;
+  /** Error text when executed is false; null otherwise. */
+  error: string | null;
+  /** True/false from read-back; null when the provider has no read-back —
+      never a claimed success without evidence. */
+  verified: boolean | null;
+  verifyDetail: string;
+  rollback: "none" | "attempted" | "ok" | "failed" | "unavailable";
+  rollbackDetail: string;
+}
+
+// ---------------------------------------------------------------------------
 // DNS integration (Phase 3)
 // ---------------------------------------------------------------------------
 

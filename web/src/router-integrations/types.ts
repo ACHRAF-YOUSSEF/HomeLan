@@ -26,6 +26,18 @@ export class RouterError extends Error {
 export type ControlTarget = { ip?: string | null; mac?: string | null; name?: string | null };
 
 /**
+ * Read-back of the router's current access-control state (Phase 6 commit AD):
+ * what the device reports right now, used to verify a write after the fact
+ * and to decide whether a rollback is warranted. `entries` mirrors whatever
+ * blacklist the provider can read; an empty list is an empty list, never a
+ * claim that nothing is blocked.
+ */
+export interface AccessStateSnapshot {
+  mode: "white" | "black" | null;
+  entries: Array<{ mac: string | null; ip: string | null }>;
+}
+
+/**
  * The standardised router/AP management interface. Implementations may only
  * claim capabilities they have *detected* on the connected device — every
  * operation must throw {@link RouterError} with code "unsupported_operation"
@@ -53,6 +65,15 @@ export interface RouterProvider {
   blockInternet(target: ControlTarget): Promise<void>;
 
   unblockInternet(target: ControlTarget): Promise<void>;
+
+  /**
+   * Optional read-back of the current access-control state, so the staged
+   * write workflow (commit AD) can verify a change after the fact and roll
+   * it back when the router disagrees. Providers without a readable
+   * blacklist leave this unimplemented — verification then stays honestly
+   * unavailable instead of claiming success.
+   */
+  readAccessState?(): Promise<AccessStateSnapshot>;
 
   /**
    * Optional ordered verification report (gateway reachability, fingerprint,

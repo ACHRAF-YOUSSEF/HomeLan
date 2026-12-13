@@ -121,3 +121,38 @@ export async function handleBandwidth(request: Request, ctx: AppContext): Promis
     const clientIp = new URL(request.url).searchParams.get("client") ?? undefined;
     return jsonResponse({ samples: await ctx.routerManager.getTraffic(clientIp ? { ip: clientIp } : null) });
 }
+
+// ---------------------------------------------------------------------------
+// Router write path (Phase 6 commit AD): preview → approve → apply, with
+// read-back verification and rollback. Admin-only (minRoleFor falls router
+// writes through to admin); every step is audited by the service itself.
+// ---------------------------------------------------------------------------
+
+/** GET /api/router/writes — honest gate state (no credentials, no secrets). */
+export function handleWriteGate(ctx: AppContext): Response {
+    return jsonResponse(ctx.routerWrites.gateState());
+}
+
+/** POST /api/router/writes/preview — stages a change; executes nothing. */
+export async function handleWritePreview(request: Request, ctx: AppContext): Promise<Response> {
+    const body = await parseBody(request);
+    return jsonResponse(ctx.routerWrites.preview(actorOf(ctx), { ip: body.ip, action: body.action }));
+}
+
+/** POST /api/router/writes/approve — explicit approval of a previewed token. */
+export async function handleWriteApprove(request: Request, ctx: AppContext): Promise<Response> {
+    const body = await parseBody(request);
+    if (body.approve !== true) badRequest("approve must be true — approval is an explicit act, never implicit");
+    return jsonResponse(ctx.routerWrites.approve(actorOf(ctx), body.token));
+}
+
+/**
+ * POST /api/router/writes/apply — executes an approved change, verifies it
+ * against the router's read-back, and rolls back on contradiction. Always
+ * answers 200 with the honest outcome (executed/verified/rollback); failures
+ * are part of the report, not a transport error.
+ */
+export async function handleWriteApply(request: Request, ctx: AppContext): Promise<Response> {
+    const body = await parseBody(request);
+    return jsonResponse(await ctx.routerWrites.apply(actorOf(ctx), body.token));
+}

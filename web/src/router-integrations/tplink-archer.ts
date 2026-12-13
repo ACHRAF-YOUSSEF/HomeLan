@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DiagnosticCheck, RouterCapabilities, RouterClientInfo, RouterDiagnosticsReport, RouterFingerprint, TrafficSample } from "../shared/types";
-import type { ControlTarget, RouterProvider } from "./types";
+import type { AccessStateSnapshot, ControlTarget, RouterProvider } from "./types";
 import { RouterError } from "./types";
 import { TpLinkEncryptor } from "./tp-link/encryptor";
 import { LuciClient, TransportError } from "./tp-link/luci-client";
@@ -302,6 +302,25 @@ export class TpLinkArcherProvider implements RouterProvider {
   async unblockInternet(target: ControlTarget): Promise<void> {
     await this.assertWritable("unblock");
     await this.removeFromBlacklist(target);
+  }
+
+  /**
+   * Read-back of the current access-control state for the staged write
+   * workflow (commit AD): the access-control mode plus every blacklist entry,
+   * as the router reports them right now. Used to verify a write after the
+   * fact and to decide whether a rollback is warranted. Read-only — this
+   * never probes or mutates the write path.
+   */
+  async readAccessState(): Promise<AccessStateSnapshot> {
+    await this.ensureSession();
+    const [mode, entries] = await Promise.all([this.currentAccessMode(), this.loadBlacklist()]);
+    return {
+      mode,
+      entries: entries.map((entry) => ({
+        mac: pickString(entry.mac, entry.macAddress),
+        ip: pickString(entry.ipaddr, entry.ip),
+      })),
+    };
   }
 
   private async assertWritable(operation: "block" | "unblock"): Promise<void> {

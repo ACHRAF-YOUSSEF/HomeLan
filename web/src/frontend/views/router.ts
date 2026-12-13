@@ -1,7 +1,7 @@
-import { Activity, Router, Settings } from "lucide";
+import { Activity, Router, Settings, ShieldExclamationPoint } from "lucide";
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
-import type { DiagnosticCheck, DiagnosticStatus, RouterClientInfo, RouterDiagnosticsReport, RouterStatus } from "../../shared/types";
+import type { DiagnosticCheck, DiagnosticStatus, RouterClientInfo, RouterDiagnosticsReport, RouterStatus, RouterWriteApplyResult, RouterWriteGateState, RouterWritePreview } from "../../shared/types";
 import { confirmModal, esc, fmtDateTime, iconSvg, toast } from "../ui";
 
 /** Credential-free config view as returned by GET /api/v1/router. */
@@ -22,6 +22,13 @@ function cfgOf(router: RouterStatus): CfgView | null {
 let lastReport: RouterDiagnosticsReport | null = null;
 let lastClients: RouterClientInfo[] | null = null;
 let lastClientsError: string | null = null;
+
+// Staged write-path workflow (commit AD), module state so it survives the
+// live re-renders: gate state, the current preview, its approval, the result.
+let writeGate: RouterWriteGateState | null = null;
+let writePreview: RouterWritePreview | null = null;
+let writeApproved = false;
+let writeResult: RouterWriteApplyResult | null = null;
 
 const module: ViewModule = {
     id: "router",
@@ -97,7 +104,9 @@ const module: ViewModule = {
             </div>
             <span class="dim" style="font-size:12px;margin-left:8px">Sync merges router observations additively — it never marks devices offline.</span>
             <div id="clients-box" style="margin-top:10px">${lastClients ? clientsTable(lastClients) : lastClientsError ? `<div class="notice err">${esc(lastClientsError)}</div>` : clientsPlaceholder(router)}</div>
-        </div>`;
+        </div>
+
+        ${state.role === "admin" ? writeCard() : ""}`;
     },
 
     bind(root) {
@@ -137,6 +146,11 @@ const module: ViewModule = {
         root.querySelector('[data-act="router-diag"]')?.addEventListener("click", () => void runDiagnostics(root));
 
         root.querySelector('[data-act="router-sync"]')?.addEventListener("click", () => void syncRouterClients(root));
+
+        // Staged write workflow (commit AD).
+        root.querySelector('[data-act="write-preview-form"]')?.addEventListener("submit", (event) => void previewWrite(event, root));
+        bindWriteActions(root);
+        if (!writeGate) void refreshWriteGate(root);
     },
 };
 
@@ -210,6 +224,167 @@ async function syncRouterClients(root: Element): Promise<void> {
         if (box) box.innerHTML = `<div class="notice err">${esc(lastClientsError)}</div>`;
         toast((error as Error).message, "error", 6000);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Staged write workflow (commit AD): preview → approve → apply, with
+// read-back verification and rollback. Admin-only surface; the server
+// re-checks every gate at apply time regardless of what the UI showed.
+// ---------------------------------------------------------------------------
+
+function writeCard(): string {
+    return `
+        <div class="card" style="margin-top:16px">
+            <h3>${iconSvg(ShieldExclamationPoint, "", 15)} Write path (staged)</h3>
+            <p class="card-sub">Every internet-access write runs <strong>preview → approve → apply</strong>, then is verified against the router's own read-back and rolled back if the router disagrees. Writes stay disabled until the opt-in above is on <em>and</em> a diagnostics run has authenticated this session — nothing is ever applied blind.</p>
+            <div id="write-gate" style="margin-top:8px">${writeGate ? writeGateHtml(writeGate) : `<span class="dim" style="font-size:12.5px">checking write gate…</span>`}</div>
+            <form data-act="write-preview-form" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+                <div class="field" style="margin:0;flex:1;min-width:170px">
+                    <label for="w-ip">Device IP</label>
+                    <input id="w-ip" name="ip" class="input mono" placeholder="192.168.1.50" required />
+                </div>
+                <div class="field" style="margin:0">
+                    <label for="w-action">Action</label>
+                    <select id="w-action" name="action" class="input">
+                        <option value="block">Block internet</option>
+                        <option value="unblock">Unblock</option>
+                    </select>
+                </div>
+                <button class="btn btn-sm" type="submit">${iconSvg(Activity, "", 12)} Preview change</button>
+            </form>
+            <div id="write-region" style="margin-top:10px">${writeRegionHtml()}</div>
+        </div>`;
+}
+
+function writeGateHtml(gate: RouterWriteGateState): string {
+    const badge = gate.ready ? `<span class="badge ok">ready</span>` : `<span class="badge warn">disabled</span>`;
+    const reasons = gate.reasons.length > 0
+        ? `<ul style="margin:6px 0 0;padding-left:18px">${gate.reasons.map((r) => `<li class="dim" style="font-size:12.5px">${esc(r)}</li>`).join("")}</ul>`
+        : "";
+    return `<p>${badge} <span class="dim" style="font-size:12px">writes are refused until every reason below is resolved</span></p>${reasons}`;
+}
+
+function writeRegionHtml(): string {
+    if (writeResult) return writeResultBox(writeResult);
+    if (writePreview) return writePreviewBox(writePreview, writeApproved);
+    return "";
+}
+
+function writePreviewBox(preview: RouterWritePreview, approved: boolean): string {
+    const warnings = preview.warnings.length > 0
+        ? `<p style="color:var(--warn);font-size:12.5px;margin:6px 0">Not applicable yet: ${esc(preview.warnings.join("; "))}</p>`
+        : "";
+    const actions = approved
+        ? `<button class="btn btn-sm btn-danger" type="button" data-act="write-apply">${iconSvg(Router, "", 12)} Apply approved change</button>`
+        : `<button class="btn btn-sm btn-primary" type="button" data-act="write-approve">Approve this change</button>`;
+    return `
+        <div class="notice">
+            <p><strong>Preview — nothing has been executed.</strong> ${esc(preview.action === "block" ? "Block" : "Unblock")} ${esc(preview.ip)}${preview.device.name ? ` (${esc(preview.device.name)})` : ""}.</p>
+            <p class="card-sub">${esc(preview.plannedChange)}</p>
+            ${warnings}
+            <p class="dim" style="font-size:12px">Approval token expires ${esc(fmtDateTime(preview.expiresAt))}.</p>
+            <div style="display:flex;gap:8px;margin-top:6px">${actions}</div>
+        </div>`;
+}
+
+function writeResultBox(result: RouterWriteApplyResult): string {
+    const executedBadge = result.executed ? `<span class="badge ok">executed</span>` : `<span class="badge err">refused</span>`;
+    const verifiedBadge = result.verified === true ? `<span class="badge ok">verified</span>`
+        : result.verified === false ? `<span class="badge err">contradicted</span>`
+        : `<span class="badge">unverified</span>`;
+    const rollbackBadge = result.rollback === "ok" ? `<span class="badge ok">rolled back</span>`
+        : result.rollback === "failed" ? `<span class="badge err">rollback failed</span>`
+        : result.rollback === "attempted" ? `<span class="badge warn">rollback attempted</span>`
+        : result.rollback === "unavailable" ? `<span class="badge warn">rollback unavailable</span>`
+        : `<span class="badge">no rollback</span>`;
+    const details = [result.verifyDetail, result.rollbackDetail, result.error].filter(Boolean)
+        .map((d) => `<p class="card-sub" style="margin:4px 0">${esc(d)}</p>`).join("");
+    return `
+        <div class="notice ${result.executed ? "" : "err"}">
+            <p>${executedBadge} ${verifiedBadge} ${rollbackBadge}</p>
+            ${details}
+            <div style="margin-top:6px"><button class="btn btn-sm" type="button" data-act="write-reset">Preview another change</button></div>
+        </div>`;
+}
+
+function bindWriteActions(root: Element): void {
+    root.querySelector('[data-act="write-approve"]')?.addEventListener("click", () => void approveWrite(root));
+    root.querySelector('[data-act="write-apply"]')?.addEventListener("click", () => void applyWrite(root));
+    root.querySelector('[data-act="write-reset"]')?.addEventListener("click", () => resetWrite(root));
+}
+
+function renderWriteRegion(root: Element): void {
+    const region = root.querySelector<HTMLElement>("#write-region");
+    if (!region) return;
+    region.innerHTML = writeRegionHtml();
+    bindWriteActions(root);
+}
+
+async function refreshWriteGate(root: Element): Promise<void> {
+    const box = root.querySelector<HTMLElement>("#write-gate");
+    try {
+        writeGate = await store.request<RouterWriteGateState>("/api/v1/router/writes");
+        if (box) box.innerHTML = writeGateHtml(writeGate);
+    } catch (error) {
+        if (box) box.innerHTML = `<div class="notice err">${esc((error as Error).message)}</div>`;
+    }
+}
+
+async function previewWrite(event: Event, root: Element): Promise<void> {
+    event.preventDefault();
+    const form = new FormData(event.target as HTMLFormElement);
+    try {
+        writePreview = await store.request<RouterWritePreview>("/api/v1/router/writes/preview", {
+            method: "POST",
+            body: { ip: String(form.get("ip")), action: String(form.get("action")) },
+        });
+        writeApproved = false;
+        writeResult = null;
+        renderWriteRegion(root);
+    } catch (error) {
+        toast((error as Error).message, "error", 6000);
+    }
+}
+
+async function approveWrite(root: Element): Promise<void> {
+    if (!writePreview) return;
+    try {
+        await store.request("/api/v1/router/writes/approve", {
+            method: "POST",
+            body: { token: writePreview.token, approve: true },
+        });
+        writeApproved = true;
+        toast("Change approved — apply it when ready", "success");
+        renderWriteRegion(root);
+    } catch (error) {
+        toast((error as Error).message, "error", 6000);
+    }
+}
+
+async function applyWrite(root: Element): Promise<void> {
+    if (!writePreview) return;
+    try {
+        writeResult = await store.request<RouterWriteApplyResult>("/api/v1/router/writes/apply", {
+            method: "POST",
+            body: { token: writePreview.token },
+        });
+        toast(
+            writeResult.executed ? "Change applied — see verification below" : "Change was not applied — see details below",
+            writeResult.executed ? "success" : "error",
+            8000,
+        );
+        renderWriteRegion(root);
+        void store.refreshDevices(); // internet-access state may have changed
+    } catch (error) {
+        toast((error as Error).message, "error", 6000);
+    }
+}
+
+function resetWrite(root: Element): void {
+    writePreview = null;
+    writeApproved = false;
+    writeResult = null;
+    renderWriteRegion(root);
 }
 
 function statusBadge(status: DiagnosticStatus): string {

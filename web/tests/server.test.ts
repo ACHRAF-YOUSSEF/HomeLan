@@ -692,6 +692,14 @@ describe("RBAC", () => {
         for (const resource of officeBody.data.resources) {
             expect(resource.officePorts.length).toBeGreaterThan(0);
         }
+
+        // The router write path (commit AD) is admin-only end to end: a
+        // viewer may read the gate state (no secrets in it) but never stage
+        // a change through it.
+        const writeGate = await fetch(`${rbacBase}/api/v1/router/writes`, { headers });
+        expect(writeGate.status).toBe(200);
+        const writePreview = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", action: "block" }) });
+        expect(writePreview.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {
@@ -746,6 +754,35 @@ describe("RBAC", () => {
         const officeProbe = await fetch(`${rbacBase}/api/v1/office/probe`, { method: "POST", headers, body: JSON.stringify({ hosts: ["10.9.8.7"] }) });
         expect(officeProbe.status).toBe(503);
         expect(((await officeProbe.json()) as { error: { code: string } }).error.code).toBe("engine_unreachable");
+
+        // The router write path is admin-only even though other router
+        // reads are not: an operator may not stage a change through it.
+        const writePreview = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", action: "block" }) });
+        expect(writePreview.status).toBe(403);
+    });
+
+    test("router write path is admin-only and honest about being disabled", async () => {
+        const adminHeaders = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+        // The gate read states honestly that nothing is ready — this suite
+        // has no router configured, no opt-in, and no diagnostics run.
+        const gate = await fetch(`${rbacBase}/api/v1/router/writes`, { headers: adminHeaders });
+        expect(gate.status).toBe(200);
+        const gateBody = await gate.json() as { data: { ready: boolean; reasons: string[]; firewallControl: boolean; diagnosticsVerified: boolean } };
+        expect(gateBody.data.ready).toBe(false);
+        expect(gateBody.data.firewallControl).toBe(false);
+        expect(gateBody.data.diagnosticsVerified).toBe(false);
+        expect(gateBody.data.reasons.length).toBeGreaterThan(0);
+
+        // An admin preview of an unknown device is an honest 404 — and even
+        // for a known device the gate refusal (not a silent success) is the
+        // only path to a write while the gate is closed.
+        const preview = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ ip: "192.0.2.123", action: "block" }) });
+        expect(preview.status).toBe(404);
+
+        // Malformed bodies are rejected at the v1 boundary.
+        const badAction = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ ip: "10.0.0.5", action: "teleport" }) });
+        expect(badAction.status).toBe(400);
     });
 
     test("announcement audiences hide targeted notes from other roles", async () => {

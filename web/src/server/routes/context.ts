@@ -4,6 +4,7 @@ import type { AuditSink } from "../../services/audit-log";
 import type { DeviceStore } from "../../services/device-store";
 import type { ControlService } from "../../services/control-service";
 import type { RouterManager } from "../../services/router-manager";
+import type { RouterWriteService } from "../../services/router-write-service";
 import type { DnsManager } from "../../services/dns-manager";
 import type { DnsQueryLogIngest } from "../../services/dns-query-log";
 import type { EngineClient } from "../../services/engine-client";
@@ -59,6 +60,10 @@ export interface AppContext {
     /** Registry of capture sources Homelan has actually talked to. */
     captureSources: CaptureSourceRepo;
     control: ControlService;
+    /** Staged router-write workflow (Phase 6 commit AD): preview → approve
+     *  → apply, with read-back verification and rollback. Disabled until
+     *  every precondition holds (audit §17). */
+    routerWrites: RouterWriteService;
     schedules: ScheduleStore;
     /** Dashboard announcements (Phase 6, commit AA — migration 011). */
     announcements: AnnouncementRepo;
