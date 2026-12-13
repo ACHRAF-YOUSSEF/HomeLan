@@ -79,6 +79,17 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
             at: z.string(),
         })
         .strict(),
+    // Announcements (commit AA): shape here, semantics (audience
+    // vocabulary, future expiry) in the handler where the error messages
+    // can name the offender.
+    "POST /announcements": z
+        .object({
+            title: z.string(),
+            body: z.string(),
+            audience: z.array(z.string()).optional(),
+            expiresAt: z.string().nullable().optional(),
+        })
+        .strict(),
     "PUT /router": z
         .object({
             provider: z.enum(["openwrt", "tplink"]),

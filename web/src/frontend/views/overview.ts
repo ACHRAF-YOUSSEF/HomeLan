@@ -1,8 +1,8 @@
-import { LayoutDashboard, Play, Square } from "lucide";
-import type { AlertRecord } from "../../shared/types";
+import { LayoutDashboard, Megaphone, Play, Plus, Square, Trash2 } from "lucide";
+import type { AlertRecord, AnnouncementRecord } from "../../shared/types";
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
-import { esc, iconSvg, timeAgo, toast } from "../ui";
+import { esc, fmtDateTime, iconSvg, timeAgo, toast } from "../ui";
 
 const module: ViewModule = {
     id: "overview",
@@ -38,6 +38,12 @@ const module: ViewModule = {
                 <p class="card-sub">Reported by the Rust CLI on this machine.</p>
                 ${hostRow(state.info)}
             </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+            <h3>${iconSvg(Megaphone, "", 15)} Announcements</h3>
+            <p class="card-sub">Notes posted to the dashboard — maintenance windows, policy changes, anything worth saying. Audience-filtered; nothing here is network telemetry.</p>
+            ${announcementsCard(state)}
         </div>
 
         <div class="card" style="margin-top:16px">
@@ -89,11 +95,136 @@ const module: ViewModule = {
                 } catch (error) { toast((error as Error).message, "error"); }
             });
         }
+
+        // --- announcements (commit AA) -----------------------------------
+        const annForm = root.querySelector<HTMLFormElement>('[data-act="ann-post-form"]');
+        root.querySelector('[data-act="ann-post-toggle"]')?.addEventListener("click", () => {
+            if (annForm) annForm.hidden = !annForm.hidden;
+        });
+        annForm?.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const title = String(root.querySelector<HTMLInputElement>("#ann-title")?.value ?? "").trim();
+            const body = String(root.querySelector<HTMLTextAreaElement>("#ann-body")?.value ?? "").trim();
+            const expiresRaw = String(root.querySelector<HTMLInputElement>("#ann-expires")?.value ?? "");
+            const checked = Array.from(root.querySelectorAll<HTMLInputElement>('input[name="ann-aud"]:checked')).map((i) => i.value);
+            // "everyone" wins: a note for all roles needs no role list.
+            const audience = checked.includes("all") ? ["all"] : checked;
+            if (title === "" || body === "") { toast("Title and message are required", "error"); return; }
+            if (audience.length === 0) { toast("Pick at least one audience", "error"); return; }
+            let expiresAt: string | null = null;
+            if (expiresRaw !== "") {
+                const at = new Date(expiresRaw);
+                if (Number.isNaN(at.getTime())) { toast("Expiry is not a valid date", "error"); return; }
+                if (at.getTime() <= Date.now()) { toast("Expiry must be in the future", "error"); return; }
+                expiresAt = at.toISOString();
+            }
+            try {
+                await store.request<AnnouncementRecord>("/api/v1/announcements", { method: "POST", body: { title, body, audience, expiresAt } });
+                if (annForm) annForm.hidden = true;
+                toast("Announcement posted");
+                await store.refreshAnnouncements();
+            } catch (error) { toast((error as Error).message, "error", 8000); }
+        });
+        for (const button of root.querySelectorAll<HTMLButtonElement>('[data-act="ann-delete"]')) {
+            button.addEventListener("click", async () => {
+                const id = button.dataset.id ?? "";
+                try {
+                    await store.request(`/api/v1/announcements/${encodeURIComponent(id)}`, { method: "DELETE" });
+                    toast("Announcement removed");
+                    await store.refreshAnnouncements();
+                } catch (error) { toast((error as Error).message, "error"); }
+            });
+        }
     },
 };
 
 function statCard(label: string, value: string, sub: string): string {
     return `<div class="card"><div class="stat"><span class="value">${esc(value)}</span><span class="unit">${esc(label)}</span></div><div class="card-sub" style="margin:6px 0 0">${esc(sub)}</div></div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Announcements (commit AA)
+// ---------------------------------------------------------------------------
+
+function isExpired(a: AnnouncementRecord): boolean {
+    return a.expiresAt !== null && new Date(a.expiresAt).getTime() <= Date.now();
+}
+
+function announcementsCard(state: Parameters<typeof module.render>[0]): string {
+    const isAdmin = state.role === "admin";
+    const active = state.announcements.filter((a) => !isExpired(a));
+    const expired = isAdmin ? state.announcements.filter(isExpired) : [];
+
+    let body: string;
+    if (active.length === 0 && expired.length === 0) {
+        body = `<p class="dim" style="margin:0">No announcements right now.${isAdmin ? " Post one below if something is worth saying to everyone watching the dashboard." : ""}</p>`;
+    } else {
+        body = active.map((a) => announcementRow(a, isAdmin, false)).join("");
+        if (expired.length > 0) {
+            body += `<p class="dim" style="margin:10px 0 4px;font-size:12px">Expired (${expired.length}) — kept until an admin removes them:</p>${expired.map((a) => announcementRow(a, isAdmin, true)).join("")}`;
+        }
+    }
+
+    // The composer is always in the DOM (hidden until asked for): a live
+    // re-render then costs the form its open state but never its listeners,
+    // and views in this codebase toggle locally instead of re-rendering.
+    const composer = isAdmin
+        ? `
+        <div style="margin-top:10px">
+            <button class="btn btn-sm btn-ghost" type="button" data-act="ann-post-toggle">${iconSvg(Plus, "", 12)} Post announcement</button>
+            ${postForm()}
+        </div>`
+        : "";
+
+    return `${body}${composer}`;
+}
+
+function announcementRow(a: AnnouncementRecord, isAdmin: boolean, expired: boolean): string {
+    const audience = a.audience.includes("all") ? "everyone" : a.audience.map(esc).join(", ");
+    const expires = a.expiresAt === null
+        ? ""
+        : ` · ${expired ? "expired" : `expires ${esc(fmtDateTime(a.expiresAt))}`}`;
+    const remove = isAdmin
+        ? `<button class="btn btn-sm btn-ghost" type="button" data-act="ann-delete" data-id="${esc(a.id)}" title="Remove this announcement">${iconSvg(Trash2, "", 12)}</button>`
+        : "";
+    return `
+        <div style="border-top:1px solid var(--border);padding:10px 0;${expired ? "opacity:0.6;" : ""}">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
+                <strong style="${expired ? "text-decoration:line-through" : ""}">${esc(a.title)}</strong>
+                ${remove}
+            </div>
+            <p style="margin:4px 0 0;font-size:13px;white-space:pre-wrap">${esc(a.body)}</p>
+            <p class="dim" style="margin:4px 0 0;font-size:11.5px">${esc(a.author)} · ${timeAgo(a.createdAt)} · audience: ${audience}${expires}</p>
+        </div>`;
+}
+
+function postForm(): string {
+    return `
+        <form data-act="ann-post-form" hidden style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px">
+            <div class="field">
+                <label for="ann-title">Title</label>
+                <input id="ann-title" class="input" type="text" maxlength="200" required autocomplete="off" />
+            </div>
+            <div class="field">
+                <label for="ann-body">Message</label>
+                <textarea id="ann-body" class="input" rows="3" maxlength="4000" required></textarea>
+            </div>
+            <div class="field">
+                <label for="ann-expires">Expires (optional)</label>
+                <input id="ann-expires" class="input" type="datetime-local" />
+            </div>
+            <fieldset style="border:none;margin:0;padding:0">
+                <legend class="dim" style="font-size:12px">Audience</legend>
+                <label style="font-size:12.5px;margin-right:12px"><input type="checkbox" name="ann-aud" value="all" checked /> everyone</label>
+                <label style="font-size:12.5px;margin-right:12px"><input type="checkbox" name="ann-aud" value="viewer" /> viewers</label>
+                <label style="font-size:12.5px;margin-right:12px"><input type="checkbox" name="ann-aud" value="operator" /> operators</label>
+                <label style="font-size:12.5px;margin-right:12px"><input type="checkbox" name="ann-aud" value="admin" /> admins</label>
+            </fieldset>
+            <div style="display:flex;gap:8px;margin-top:10px">
+                <button class="btn btn-sm btn-primary" type="submit">${iconSvg(Megaphone, "", 12)} Post</button>
+                <button class="btn btn-sm btn-ghost" type="button" data-act="ann-post-toggle">Cancel</button>
+            </div>
+        </form>`;
 }
 
 /**

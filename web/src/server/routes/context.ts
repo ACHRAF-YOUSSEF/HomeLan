@@ -12,7 +12,7 @@ import type { WatchManager } from "../../services/watch-manager";
 import type { AuthSession, AuthService } from "../auth";
 import type { WsHub } from "../ws-hub";
 import type { UserRole } from "../../shared/types";
-import type { AlertRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, TrafficFlowRepo, CaptureSourceRepo } from "../../db/repos";
+import type { AlertRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, TrafficFlowRepo, CaptureSourceRepo, AnnouncementRepo } from "../../db/repos";
 import type { DnsPolicyEngine } from "../../services/dns-policy";
 import type { FlowIngest } from "../../services/flow-ingest";
 import type { SecurityLoop } from "../../services/security-loop";
@@ -60,6 +60,8 @@ export interface AppContext {
     captureSources: CaptureSourceRepo;
     control: ControlService;
     schedules: ScheduleStore;
+    /** Dashboard announcements (Phase 6, commit AA — migration 011). */
+    announcements: AnnouncementRepo;
 }
 
 /** Extracts a bearer token from the Authorization header, or null. */

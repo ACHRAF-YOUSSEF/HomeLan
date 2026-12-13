@@ -5,6 +5,8 @@ import type {
   AlertConfidence,
   AlertKind,
   AlertRecord,
+  AnnouncementAudience,
+  AnnouncementRecord,
   AuditEntry,
   ConnectionStatus,
   DeviceCategory,
@@ -1773,5 +1775,87 @@ export class CaptureSourceRepo {
       )
       .all() as Array<Omit<CaptureSourceRow, "active"> & { active: number }>;
     return rows.map((row) => ({ ...row, active: row.active === 1 }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Announcements (Phase 6, commit AA — migration 011)
+// ---------------------------------------------------------------------------
+
+interface AnnouncementRow {
+  id: string;
+  title: string;
+  body: string;
+  audience: string;
+  author: string;
+  created_at: string;
+  expires_at: string | null;
+}
+
+function rowToAnnouncement(row: AnnouncementRow): AnnouncementRecord {
+  let audience: AnnouncementAudience[];
+  try {
+    const parsed = JSON.parse(row.audience) as unknown;
+    audience = Array.isArray(parsed) && parsed.length > 0 ? (parsed as AnnouncementAudience[]) : ["all"];
+  } catch {
+    // Corrupt audience JSON must not take the whole list down: fall back to
+    // the default rather than throwing at read time.
+    audience = ["all"];
+  }
+  return {
+    id: row.id,
+    title: row.title,
+    body: row.body,
+    audience,
+    author: row.author,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  };
+}
+
+/**
+ * Persistence for dashboard announcements. Reads are role-filtered: a note
+ * is visible to a caller when its audience contains "all" or the caller's
+ * own role — the server never hands over a targeted note it was not
+ * addressed to. Expiry is NOT filtered at read time: an expired record
+ * stays visible (dimmed) until deleted, so an admin can always clean the
+ * medium up; readers render the expired state from `expiresAt`.
+ */
+export class AnnouncementRepo {
+  constructor(private readonly db: Database) {}
+
+  /** Announcements visible to `role`, newest first. */
+  listFor(role: string): AnnouncementRecord[] {
+    const rows = this.db
+      .query("SELECT id, title, body, audience, author, created_at, expires_at FROM announcements ORDER BY created_at DESC, rowid DESC")
+      .all() as AnnouncementRow[];
+    return rows
+      .map(rowToAnnouncement)
+      .filter((a) => a.audience.includes("all") || a.audience.includes(role as AnnouncementAudience));
+  }
+
+  /** Every announcement, newest first — admin-only view of the full set. */
+  listAll(): AnnouncementRecord[] {
+    const rows = this.db
+      .query("SELECT id, title, body, audience, author, created_at, expires_at FROM announcements ORDER BY created_at DESC, rowid DESC")
+      .all() as AnnouncementRow[];
+    return rows.map(rowToAnnouncement);
+  }
+
+  /** Inserts an announcement; returns the stored record. */
+  create(input: { title: string; body: string; audience: AnnouncementAudience[]; author: string; createdAt: string; expiresAt: string | null }): AnnouncementRecord {
+    const id = crypto.randomUUID();
+    this.db
+      .query("INSERT INTO announcements (id, title, body, audience, author, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, input.title, input.body, JSON.stringify(input.audience), input.author, input.createdAt, input.expiresAt);
+    const row = this.db
+      .query("SELECT id, title, body, audience, author, created_at, expires_at FROM announcements WHERE id = ?")
+      .get(id) as AnnouncementRow;
+    return rowToAnnouncement(row);
+  }
+
+  /** Removes an announcement by id; false when no row matched. */
+  deleteById(id: string): boolean {
+    return this.db.query("DELETE FROM announcements WHERE id = ?").run(id).changes > 0;
   }
 }

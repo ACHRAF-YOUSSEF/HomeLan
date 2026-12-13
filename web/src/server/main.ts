@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AlertRepo, AuditRepo, CaptureSourceRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, TrafficFlowRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AnnouncementRepo, AuditRepo, CaptureSourceRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, TrafficFlowRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -32,6 +32,7 @@ import * as dns from "./routes/dns-routes";
 import * as traffic from "./routes/traffic-routes";
 import * as security from "./routes/security-routes";
 import * as control from "./routes/control-routes";
+import * as announcements from "./routes/announcement-routes";
 import { v1Dispatch } from "./routes/v1";
 
 /**
@@ -72,6 +73,9 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const groups = new GroupRepo(db);
     const scans = new ScanRepo(db);
     const services = new ServiceSeedRepo(db);
+    // Dashboard announcements (Phase 6, commit AA): DB-backed broadcast
+    // medium, admin-posted, role-audience-filtered reads.
+    const announcementRepo = new AnnouncementRepo(db);
     const engine = new EngineClient({ url: config.engineUrl, token: config.engineToken });
     const hub = new WsHub();
     const audit = new AuditRepo(db);
@@ -153,7 +157,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, schedules, announcements: announcementRepo },
         bootstrapped,
     };
 }
@@ -343,6 +347,17 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
         case "audit":
             if (method === "GET") return system.handleAudit(request, scoped);
             break;
+        case "announcements": {
+            const id = segments[2];
+            // Reads are viewer-level (the GET rule above); posting and
+            // removing are admin acts — the medium is broadcast to
+            // everyone, so only admins may speak through it. minRoleFor's
+            // default admin rule covers POST/DELETE without a special case.
+            if (method === "GET" && !id) return announcements.handleAnnouncementList(scoped);
+            if (method === "POST" && !id) return announcements.handleAnnouncementCreate(request, scoped);
+            if (method === "DELETE" && id && !segments[3]) return announcements.handleAnnouncementDelete(id, scoped);
+            break;
+        }
     }
 
     throw new HttpError(404, "not_found", `no API route for ${method} /api/${segments.slice(1).join("/")}`);

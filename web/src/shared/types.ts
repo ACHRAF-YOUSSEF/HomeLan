@@ -219,6 +219,38 @@ export interface AlertRecord {
 }
 
 // ---------------------------------------------------------------------------
+// Announcements (Phase 6, commit AA — migration 011)
+// ---------------------------------------------------------------------------
+
+/**
+ * Who an announcement is addressed to. "all" is the default; the server
+ * filters reads by the caller's role, so a targeted note is never handed to
+ * users it was not addressed to.
+ */
+export type AnnouncementAudience = "all" | UserRole;
+
+export interface AnnouncementRecord {
+  id: string;
+  title: string;
+  body: string;
+  /** Parsed from audience_json; always contains at least one entry. */
+  audience: AnnouncementAudience[];
+  author: string;
+  createdAt: string;
+  /** NULL = never expires; past this timestamp the record leaves reads. */
+  expiresAt: string | null;
+}
+
+/** Body contract for POST /api(/v1)/announcements (validated in v1.ts). */
+export interface AnnouncementInput {
+  title: string;
+  body: string;
+  audience?: AnnouncementAudience[];
+  /** ISO-8601 timestamp or null/absent for "never expires". */
+  expiresAt?: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // Host network information (Rust `info --json`)
 // ---------------------------------------------------------------------------
 
@@ -1049,7 +1081,10 @@ export type ServerEvent =
   | { type: "inventory_changed" }
   // An alert changed state (raised alerts also ride the scan report); the
   // full record lets every client upsert by id without a refetch.
-  | { type: "alert_updated"; payload: AlertRecord };
+  | { type: "alert_updated"; payload: AlertRecord }
+  // An announcement was posted or removed — payload omitted: the list is
+  // small and every client refetches (same pattern as dns_policies_changed).
+  | { type: "announcements_changed" };
 
 /** Errors carry a machine-readable code so the frontend can react to them. */
 export type ApiErrorCode =

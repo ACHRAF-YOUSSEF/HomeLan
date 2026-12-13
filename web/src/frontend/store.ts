@@ -1,5 +1,5 @@
 import type {
-    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, SecurityStatusResponse, ServiceSeed, TrafficStatus, WatchStatus,
+    AlertRecord, AnnouncementRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, SecurityStatusResponse, ServiceSeed, TrafficStatus, UserRole, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -32,6 +32,10 @@ export interface AppState {
     traffic: TrafficStatus | null;
     /** Security loop status (Phase 5, commit Z); null until the first fetch. */
     security: SecurityStatusResponse | null;
+    /** Dashboard announcements visible to the current role (commit AA). */
+    announcements: AnnouncementRecord[];
+    /** The signed-in user's role; null until the auth check lands. */
+    role: UserRole | null;
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -51,6 +55,8 @@ class Store {
         dnsPolicies: null,
         traffic: null,
         security: null,
+        announcements: [],
+        role: null,
         liveConnected: false,
         lastScanReport: null,
     };
@@ -147,7 +153,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic, security] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic, security, announcements, me] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -161,6 +167,8 @@ class Store {
             this.request<DnsPolicyListState>("/api/v1/dns/policies"),
             this.request<TrafficStatus>("/api/v1/traffic/status"),
             this.request<SecurityStatusResponse>("/api/v1/security/status"),
+            this.request<{ announcements: AnnouncementRecord[] }>("/api/v1/announcements"),
+            this.request<{ authenticated: boolean; username: string | null; role: UserRole | null }>("/api/v1/auth/check"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -181,6 +189,8 @@ class Store {
         assign(dnsPolicies, (v) => { this.state.dnsPolicies = v; });
         assign(traffic, (v) => { this.state.traffic = v; });
         assign(security, (v) => { this.state.security = v; });
+        assign(announcements, (v) => { this.state.announcements = v.announcements ?? []; });
+        assign(me, (v) => { this.state.role = v.role; });
 
         this.bootstrapped = true;
         this.notify();
@@ -273,6 +283,10 @@ class Store {
                 // fresh store + revision so views never lag behind.
                 void this.refreshDnsPolicies();
                 break;
+            case "announcements_changed":
+                // A note was posted or removed; the list is small, refetch.
+                void this.refreshAnnouncements();
+                break;
         }
     }
 
@@ -352,6 +366,15 @@ class Store {
             this.state.security = await this.request<SecurityStatusResponse>("/api/v1/security/status");
             this.notify({ type: "security_status" });
         } catch { /* keep last known status */ }
+    }
+
+    /** Pull the announcement list (posts/removes also ride announcements_changed). */
+    async refreshAnnouncements(): Promise<void> {
+        try {
+            const v = await this.request<{ announcements: AnnouncementRecord[] }>("/api/v1/announcements");
+            this.state.announcements = v.announcements ?? [];
+            this.notify({ type: "announcements" });
+        } catch { /* keep last known list */ }
     }
 
     /** Re-pull server-side state after an SSE reconnect (missed broadcasts). */

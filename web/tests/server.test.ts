@@ -372,6 +372,51 @@ describe("HTTP surface", () => {
         expect(scans[0].detail).toContain("services checked=0");
     });
 
+    test("announcements round-trip through SQLite and clean up after themselves", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        // Post: the record comes back complete (v1 envelope unwrapped by the
+        // client in the app; the raw shape is checked here).
+        const create = await fetch(`${base}/api/v1/announcements`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ title: "Maintenance window", body: "Rebooting the DNS instance Sunday 03:00.", audience: ["all"] }),
+        });
+        expect(create.status).toBe(201);
+        const record = await create.json() as { data: { id: string; title: string; audience: string[]; author: string; expiresAt: string | null } };
+        expect(record.data.title).toBe("Maintenance window");
+        expect(record.data.audience).toEqual(["all"]);
+        expect(record.data.author).toBe("admin");
+        expect(record.data.expiresAt).toBeNull();
+
+        // It shows up in the list…
+        const list = await (await fetch(`${base}/api/v1/announcements`, { headers })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(list.data.announcements.some((a) => a.id === record.data.id)).toBe(true);
+
+        // …and the semantics the zod schema cannot express are enforced:
+        const badAudience = await fetch(`${base}/api/v1/announcements`, { method: "POST", headers, body: JSON.stringify({ title: "x", body: "y", audience: ["everyone"] }) });
+        expect(badAudience.status).toBe(400);
+        const pastExpiry = await fetch(`${base}/api/v1/announcements`, { method: "POST", headers, body: JSON.stringify({ title: "x", body: "y", expiresAt: "2020-01-01T00:00:00.000Z" }) });
+        expect(pastExpiry.status).toBe(400);
+        const emptyTitle = await fetch(`${base}/api/v1/announcements`, { method: "POST", headers, body: JSON.stringify({ title: "   ", body: "y" }) });
+        expect(emptyTitle.status).toBe(400);
+        // The refusals left nothing behind.
+        const afterRefusals = await (await fetch(`${base}/api/v1/announcements`, { headers })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(afterRefusals.data.announcements).toHaveLength(list.data.announcements.length);
+
+        // Removal is real, idempotent-checked, and audited both ways.
+        const del = await fetch(`${base}/api/v1/announcements/${record.data.id}`, { method: "DELETE", headers });
+        expect(del.status).toBe(200);
+        const delAgain = await fetch(`${base}/api/v1/announcements/${record.data.id}`, { method: "DELETE", headers });
+        expect(delAgain.status).toBe(404);
+        const gone = await (await fetch(`${base}/api/v1/announcements`, { headers })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(gone.data.announcements.some((a) => a.id === record.data.id)).toBe(false);
+
+        const audit = await (await fetch(`${base}/api/audit?limit=100`, { headers })).json() as { entries: Array<{ action: string; actor: string; result: string }> };
+        expect(audit.entries.some((e) => e.action === "announcement_create" && e.actor === "admin" && e.result === "ok")).toBe(true);
+        expect(audit.entries.some((e) => e.action === "announcement_delete" && e.result === "ok")).toBe(true);
+    });
+
     test("groups round-trip through SQLite and clean up after themselves", async () => {
         const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
@@ -601,6 +646,15 @@ describe("RBAC", () => {
         expect(policyReadV1.status).toBe(200);
         const policyWriteV1 = await fetch(`${rbacBase}/api/v1/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Nope", spec: { blockDomains: [], allowDomains: [] } }) });
         expect(policyWriteV1.status).toBe(403);
+
+        // Announcements: reads are viewer-level, but posting/removing is an
+        // admin act — a viewer may read the medium, never speak through it.
+        const annRead = await fetch(`${rbacBase}/api/v1/announcements`, { headers });
+        expect(annRead.status).toBe(200);
+        const annPost = await fetch(`${rbacBase}/api/v1/announcements`, { method: "POST", headers, body: JSON.stringify({ title: "x", body: "y" }) });
+        expect(annPost.status).toBe(403);
+        const annDel = await fetch(`${rbacBase}/api/v1/announcements/whatever`, { method: "DELETE", headers });
+        expect(annDel.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {
@@ -639,6 +693,41 @@ describe("RBAC", () => {
         const secBody = await secScan.json() as { data: { report: { ok: boolean; raised: number } } };
         expect(secBody.data.report.ok).toBe(true);
         expect(secBody.data.report.raised).toBe(0);
+
+        // Announcements are admin-only: an operator may read the medium but
+        // not post to it or remove from it.
+        const annRead = await fetch(`${rbacBase}/api/v1/announcements`, { headers });
+        expect(annRead.status).toBe(200);
+        const annPost = await fetch(`${rbacBase}/api/v1/announcements`, { method: "POST", headers, body: JSON.stringify({ title: "x", body: "y" }) });
+        expect(annPost.status).toBe(403);
+        const annDel = await fetch(`${rbacBase}/api/v1/announcements/whatever`, { method: "DELETE", headers });
+        expect(annDel.status).toBe(403);
+    });
+
+    test("announcement audiences hide targeted notes from other roles", async () => {
+        // An admin posts a note addressed to operators only; viewers must
+        // never receive it, operators and admins must.
+        const adminHeaders = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+        const create = await fetch(`${rbacBase}/api/v1/announcements`, {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({ title: "Ops-only note", body: "Printer queue drained.", audience: ["operator"] }),
+        });
+        expect(create.status).toBe(201);
+        const { data } = await create.json() as { data: { id: string } };
+
+        const viewerList = await (await fetch(`${rbacBase}/api/v1/announcements`, { headers: { Authorization: `Bearer ${viewerToken}` } })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(viewerList.data.announcements.some((a) => a.id === data.id)).toBe(false);
+
+        const operatorList = await (await fetch(`${rbacBase}/api/v1/announcements`, { headers: { Authorization: `Bearer ${operatorToken}` } })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(operatorList.data.announcements.some((a) => a.id === data.id)).toBe(true);
+
+        // Admins administer the medium: they see every note, whatever the
+        // audience. Cleanup keeps the suite tidy.
+        const adminList = await (await fetch(`${rbacBase}/api/v1/announcements`, { headers: adminHeaders })).json() as { data: { announcements: Array<{ id: string }> } };
+        expect(adminList.data.announcements.some((a) => a.id === data.id)).toBe(true);
+        const del = await fetch(`${rbacBase}/api/v1/announcements/${data.id}`, { method: "DELETE", headers: adminHeaders });
+        expect(del.status).toBe(200);
     });
 
     test("admin passes the router role gate (invalid config still rejected as 400)", async () => {

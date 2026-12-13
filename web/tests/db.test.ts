@@ -52,19 +52,19 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("migrations", () => {
-    test("a fresh database gets the full schema (Phases 1–5), recorded in the ledger", () => {
+    test("a fresh database gets the full schema (Phases 1–6), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(10);
+        expect(applied).toBe(11);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(10);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        expect(ledger).toHaveLength(11);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts", "dns_providers", "dns_queries", "policies", "policy_assignments", "policy_history", "dns_sync_state", "traffic_flows", "capture_sources"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts", "dns_providers", "dns_queries", "policies", "policy_assignments", "policy_history", "dns_sync_state", "traffic_flows", "capture_sources", "announcements"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
@@ -130,7 +130,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(7); // 004 + 005 + 006 + 007 + 008 + 009 + 010 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(8); // 004 + 005 + 006 + 007 + 008 + 009 + 010 + 011 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -321,7 +321,7 @@ describe("AlertRepo (commit M)", () => {
         db.query("INSERT INTO alerts (kind, device_id, message, status, created_at) VALUES ('unknown_device', 'dev-legacy', 'open one', 'open', '2026-01-01T00:00:00.000Z')").run();
         db.query("INSERT INTO alerts (kind, device_id, message, status, created_at, dismissed_at) VALUES ('unknown_device', 'dev-legacy-2', 'dismissed one', 'dismissed', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 009 + 010 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(3); // 009 + 010 + 011 remain
 
         const rows = db.query("SELECT * FROM alerts ORDER BY id").all() as Array<Record<string, unknown>>;
         expect(rows).toHaveLength(2);
@@ -593,7 +593,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(8); // 003 + 004 + 005 + 006 + 007 + 008 + 009 + 010 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(9); // 003 + 004 + 005 + 006 + 007 + 008 + 009 + 010 + 011 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([
