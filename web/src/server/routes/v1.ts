@@ -89,6 +89,11 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
         })
         .strict(),
     "POST /router/diagnostics": z.object({ password: z.string().optional() }).strict(),
+    // Capture control: interface is optional (absent = the engine's default
+    // interface); anything else is rejected at the boundary.
+    "POST /traffic/capture/start": z
+        .object({ interface: z.string().min(1).max(64).optional() })
+        .strict(),
     "PUT /dns": z
         .object({
             provider: z.enum(["adguard"]),

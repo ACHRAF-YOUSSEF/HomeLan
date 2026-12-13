@@ -28,6 +28,7 @@ import * as devices from "./routes/device-routes";
 import * as alerts from "./routes/alert-routes";
 import * as router from "./routes/router-routes";
 import * as dns from "./routes/dns-routes";
+import * as traffic from "./routes/traffic-routes";
 import * as control from "./routes/control-routes";
 import { v1Dispatch } from "./routes/v1";
 
@@ -166,6 +167,9 @@ function minRoleFor(method: string, segments: string[]): UserRole {
     if (resource === "logout") return "viewer"; // anyone may end their own session
     if (resource === "discover" || resource === "ports") return "operator";
     if (resource === "watch" && method === "POST") return "operator";
+    // Capture start/stop are operational acts (like scanning/watch); the
+    // traffic mirror reads stay viewer-level via the GET rule above.
+    if (resource === "traffic" && method === "POST") return "operator";
     if (resource === "devices" && method === "PATCH") return "operator";
     if (resource === "alerts" && method === "POST") return "operator"; // dismissing is an operational act
     if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
@@ -279,6 +283,14 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
                 if (action && !segments[4] && method === "PUT") return dns.handlePolicyUpdate(action, request, scoped);
                 if (action && !segments[4] && method === "DELETE") return dns.handlePolicyDelete(action, scoped);
             }
+            break;
+        }
+        case "traffic": {
+            const sub = segments[2];
+            if (method === "GET" && sub === "status") return traffic.handleTrafficStatus(scoped);
+            if (method === "GET" && sub === "flows") return traffic.handleTrafficFlows(request, scoped);
+            if (method === "POST" && sub === "capture" && segments[3] === "start") return traffic.handleCaptureStart(request, scoped);
+            if (method === "POST" && sub === "capture" && segments[3] === "stop") return traffic.handleCaptureStop(scoped);
             break;
         }
         case "control": {

@@ -9,14 +9,15 @@ import { ShieldCheck, Waypoints } from "lucide";
 const VIEWS: Record<string, ViewModule> = {};
 
 async function registerViews(): Promise<void> {
-    const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, dns, dnsPolicies, audit] =
+    const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, dns, dnsPolicies, traffic, audit] =
         await Promise.all([
             import("./views/overview"), import("./views/devices"), import("./views/scanner"),
             import("./views/ports"), import("./views/management"), import("./views/bandwidth"),
             import("./views/topology"), import("./views/monitoring"), import("./views/history"),
-            import("./views/router"), import("./views/dns"), import("./views/dns-policies"), import("./views/audit"),
+            import("./views/router"), import("./views/dns"), import("./views/dns-policies"),
+            import("./views/traffic"), import("./views/audit"),
         ]);
-    for (const mod of [overview.default, devices.default, scanner.default, ports.default, management.default, bandwidth.default, topology.default, monitoring.default, history.default, router.default, dns.default, dnsPolicies.default, audit.default]) {
+    for (const mod of [overview.default, devices.default, scanner.default, ports.default, management.default, bandwidth.default, topology.default, monitoring.default, history.default, router.default, dns.default, dnsPolicies.default, traffic.default, audit.default]) {
         VIEWS[mod.id] = mod;
     }
 }

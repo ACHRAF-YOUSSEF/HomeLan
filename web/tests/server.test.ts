@@ -226,6 +226,86 @@ describe("HTTP surface", () => {
         expect(afterBody.data.configured).toBe(false);
     });
 
+    test("traffic endpoints report honest state without an engine", async () => {
+        const headers = { Authorization: `Bearer ${token}` };
+
+        // Status: engine unconfigured is an honest report — never probed,
+        // never simulated; the §18 visibility note always travels.
+        const status = await fetch(`${base}/api/v1/traffic/status`, { headers });
+        expect(status.status).toBe(200);
+        const body = await status.json() as {
+            data: {
+                engineConfigured: boolean;
+                capture: unknown;
+                captureError: string | null;
+                lastKnown: unknown;
+                mirror: { running: boolean };
+                sources: unknown[];
+                flowCount: number;
+                retentionDays: number;
+                visibilityNote: string;
+            };
+        };
+        expect(body.data.engineConfigured).toBe(false);
+        expect(body.data.capture).toBeNull();
+        expect(body.data.captureError).toBeNull();
+        expect(body.data.lastKnown).toBeNull();
+        expect(body.data.sources).toEqual([]);
+        expect(body.data.flowCount).toBe(0);
+        expect(body.data.mirror.running).toBe(true); // the loop runs; it no-ops honestly
+        expect(body.data.retentionDays).toBe(30);
+        expect(body.data.visibilityNote).toContain("switched LAN");
+        expect(body.data.visibilityNote).toContain("not visible without SPAN");
+
+        // Flows: the mirror's read side never probes the engine — an empty
+        // mirror is an honest empty list, not an error and not a simulation.
+        const flows = await fetch(`${base}/api/v1/traffic/flows`, { headers });
+        expect(flows.status).toBe(200);
+        const flowsBody = await flows.json() as { data: { flows: unknown[]; count: number; visibilityNote: string; retentionDays: number } };
+        expect(flowsBody.data.flows).toEqual([]);
+        expect(flowsBody.data.count).toBe(0);
+        expect(flowsBody.data.visibilityNote).toContain("switched LAN");
+
+        // Filter validation: limit bounds and IPv4 shape are checked here.
+        const badLimit = await fetch(`${base}/api/traffic/flows?limit=0`, { headers });
+        expect(badLimit.status).toBe(400);
+        const bigLimit = await fetch(`${base}/api/traffic/flows?limit=5001`, { headers });
+        expect(bigLimit.status).toBe(400);
+        const badIp = await fetch(`${base}/api/traffic/flows?src_ip=999.1.1.1`, { headers });
+        expect(badIp.status).toBe(400);
+        const badProto = await fetch(`${base}/api/traffic/flows?proto=not a proto`, { headers });
+        expect(badProto.status).toBe(400);
+
+        // Capture control fails honestly while the engine is unconfigured —
+        // 503 with the configuration reason, never a fake success.
+        const jsonHeaders = { ...headers, "Content-Type": "application/json" };
+        const start = await fetch(`${base}/api/v1/traffic/capture/start`, { method: "POST", headers: jsonHeaders, body: "{}" });
+        expect(start.status).toBe(503);
+        expect(((await start.json()) as { error: { code: string } }).error.code).toBe("engine_unreachable");
+
+        const stop = await fetch(`${base}/api/v1/traffic/capture/stop`, { method: "POST", headers: jsonHeaders, body: "{}" });
+        expect(stop.status).toBe(503);
+
+        // The failed attempts are audited as errors — the trail is honest too.
+        const audit = await (await fetch(`${base}/api/audit?limit=50`, { headers })).json() as { entries: Array<{ action: string; result: string }> };
+        const captureAudits = audit.entries.filter((entry) => entry.action === "traffic_capture_start");
+        expect(captureAudits.length).toBeGreaterThanOrEqual(1);
+        expect(captureAudits.every((entry) => entry.result === "error")).toBe(true);
+    });
+
+    test("the v1 boundary rejects malformed capture-start bodies", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        // A non-string interface and an unknown field are both rejected at
+        // the zod boundary (strict schema) before the engine is involved.
+        const badType = await fetch(`${base}/api/v1/traffic/capture/start`, { method: "POST", headers, body: JSON.stringify({ interface: 42 }) });
+        expect(badType.status).toBe(400);
+        const unknownField = await fetch(`${base}/api/v1/traffic/capture/start`, { method: "POST", headers, body: JSON.stringify({ nope: true }) });
+        expect(unknownField.status).toBe(400);
+        const emptyInterface = await fetch(`${base}/api/v1/traffic/capture/start`, { method: "POST", headers, body: JSON.stringify({ interface: "" }) });
+        expect(emptyInterface.status).toBe(400);
+    });
+
     test("groups round-trip through SQLite and clean up after themselves", async () => {
         const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
@@ -432,6 +512,14 @@ describe("RBAC", () => {
         const coverageRead = await fetch(`${rbacBase}/api/dns/coverage`, { headers });
         expect(coverageRead.status).toBe(200);
 
+        // Traffic mirror reads are viewer-level too; capture control is not.
+        const trafficRead = await fetch(`${rbacBase}/api/v1/traffic/flows`, { headers });
+        expect(trafficRead.status).toBe(200);
+        const trafficStatus = await fetch(`${rbacBase}/api/v1/traffic/status`, { headers });
+        expect(trafficStatus.status).toBe(200);
+        const captureStart = await fetch(`${rbacBase}/api/v1/traffic/capture/start`, { method: "POST", headers, body: "{}" });
+        expect(captureStart.status).toBe(403);
+
         // The same gate holds through the v1 surface — reads are viewer-level
         // (minRoleFor's GET rule fires first), writes stay operator-level.
         const policyReadV1 = await fetch(`${rbacBase}/api/v1/dns/policies`, { headers });
@@ -461,6 +549,12 @@ describe("RBAC", () => {
         const save = await fetch(`${rbacBase}/api/router`, { method: "PUT", headers, body: JSON.stringify({ provider: "openwrt", baseUrl: "http://127.0.0.1:39998", username: "root", enableFirewallControl: false }) });
         expect(save.status).toBe(403);
         expect(((await save.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+
+        // Capture control is operator-level: the gate passes and the
+        // unconfigured engine fails honestly (503), not 403.
+        const captureStart = await fetch(`${rbacBase}/api/v1/traffic/capture/start`, { method: "POST", headers, body: "{}" });
+        expect(captureStart.status).toBe(503);
+        expect(((await captureStart.json()) as { error: { code: string } }).error.code).toBe("engine_unreachable");
     });
 
     test("admin passes the router role gate (invalid config still rejected as 400)", async () => {

@@ -741,6 +741,107 @@ export interface DnsPolicyPreviewEntry {
 }
 
 // ---------------------------------------------------------------------------
+// Traffic monitoring (Phase 4) — engine capture mirrored into SQLite (commit V)
+// ---------------------------------------------------------------------------
+
+/**
+ * Engine capture snapshot as exposed by GET /api/traffic/status. Flat
+ * snake_case — structurally identical to the engine's own status shape
+ * (crates/homelan-engine/src/capture.rs), passed through verbatim so the
+ * dashboard never re-words the engine's facts.
+ */
+export interface TrafficCaptureSnapshot {
+  running: boolean;
+  interface: string | null;
+  started_at: string | null;
+  frames_seen: number;
+  frames_dropped: number;
+  parse_errors: number;
+  flows: number;
+  flows_evicted: number;
+  max_flows: number;
+  /** §18 visibility limits, verbatim from the engine — always present. */
+  visibility_note: string;
+}
+
+/** One capture-source registry row (a status cache, never a log). */
+export interface TrafficCaptureSourceInfo {
+  kind: string;
+  interface: string | null;
+  /** Whether the source was active on its last successful poll. */
+  active: boolean;
+  error: string | null;
+  lastSeenAt: string | null;
+}
+
+/** The mirror loop's health (FlowIngest.status(), pass-through). */
+export interface TrafficMirrorStatus {
+  running: boolean;
+  lastRunAt: string | null;
+  lastError: string | null;
+  /** Whether the engine capture was running on the newest observed tick. */
+  captureRunning: boolean | null;
+  insertedTotal: number;
+  lastReport: {
+    ok: boolean;
+    captureRunning: boolean;
+    fetched: number;
+    upserted: number;
+    pruned: number;
+    error: string | null;
+  } | null;
+}
+
+/** Full GET /api/traffic/status payload. */
+export interface TrafficStatus {
+  engineConfigured: boolean;
+  /** Live engine status when the engine answered this request; null when
+   *  unreachable (captureError says why) or unconfigured (never probed). */
+  capture: TrafficCaptureSnapshot | null;
+  captureError: string | null;
+  /** Last-known engine status from the registry cache — a cache for offline
+   *  display, never a claim of current capture. */
+  lastKnown: TrafficCaptureSnapshot | null;
+  lastKnownAt: string | null;
+  mirror: TrafficMirrorStatus;
+  sources: TrafficCaptureSourceInfo[];
+  flowCount: number;
+  retentionDays: number;
+  /** §18 visibility limits: the engine's wording when known, Homelan's
+   *  contract otherwise — the UI always states the limits. */
+  visibilityNote: string;
+}
+
+/** One mirrored flow row (GET /api/traffic/flows). */
+export interface TrafficFlowRow {
+  id: number;
+  srcIp: string;
+  dstIp: string;
+  /** Device UUID resolved at ingest time (a snapshot); null when unresolved. */
+  srcDeviceId: string | null;
+  dstDeviceId: string | null;
+  srcPort: number | null;
+  dstPort: number | null;
+  proto: string;
+  /** Port-based guess by the engine; null when unknown — never authoritative. */
+  service: string | null;
+  bytes: number;
+  packets: number;
+  firstAt: string;
+  lastAt: string;
+  captureSource: string;
+  direction: string;
+}
+
+/** GET /api/traffic/flows payload — the mirror's read side, never a probe. */
+export interface TrafficFlowsResponse {
+  flows: TrafficFlowRow[];
+  count: number;
+  visibilityNote: string;
+  retentionDays: number;
+}
+
+// ---------------------------------------------------------------------------
 // Audit + auth + SSE
 // ---------------------------------------------------------------------------
 

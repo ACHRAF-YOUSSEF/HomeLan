@@ -1,5 +1,5 @@
 import type {
-    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, WatchStatus,
+    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, TrafficStatus, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -28,6 +28,8 @@ export interface AppState {
     dns: DnsStatus | null;
     /** The authoritative DNS policy store (commit Q). */
     dnsPolicies: DnsPolicyListState | null;
+    /** Traffic capture/mirror status (Phase 4, commit V). */
+    traffic: TrafficStatus | null;
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -45,6 +47,7 @@ class Store {
         alerts: [],
         dns: null,
         dnsPolicies: null,
+        traffic: null,
         liveConnected: false,
         lastScanReport: null,
     };
@@ -141,7 +144,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -153,6 +156,7 @@ class Store {
             this.request<{ alerts: AlertRecord[] }>("/api/v1/alerts"),
             this.request<DnsStatus>("/api/v1/dns"),
             this.request<DnsPolicyListState>("/api/v1/dns/policies"),
+            this.request<TrafficStatus>("/api/v1/traffic/status"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -171,6 +175,7 @@ class Store {
         assign(alerts, (v) => { this.state.alerts = v.alerts ?? []; });
         assign(dns, (v) => { this.state.dns = v; });
         assign(dnsPolicies, (v) => { this.state.dnsPolicies = v; });
+        assign(traffic, (v) => { this.state.traffic = v; });
 
         this.bootstrapped = true;
         this.notify();
@@ -326,6 +331,14 @@ class Store {
             this.state.dnsPolicies = await this.request<DnsPolicyListState>("/api/v1/dns/policies");
             this.notify({ type: "dns_policies" });
         } catch { /* keep last known store */ }
+    }
+
+    /** Pull traffic capture/mirror status (capture actions change it out-of-band). */
+    async refreshTraffic(): Promise<void> {
+        try {
+            this.state.traffic = await this.request<TrafficStatus>("/api/v1/traffic/status");
+            this.notify({ type: "traffic_status" });
+        } catch { /* keep last known status */ }
     }
 
     /** Re-pull server-side state after an SSE reconnect (missed broadcasts). */
