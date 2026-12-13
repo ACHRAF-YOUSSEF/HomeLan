@@ -106,6 +106,52 @@ export interface EngineFlowsResponse {
   visibility_note: string;
 }
 
+/**
+ * One anomaly finding from the engine's capture session (Phase 5, commit X
+ * on the Rust side). Every finding is a heuristic suspicion carrying a
+ * confidence label — the engine never claims a confirmed attack — and the
+ * §18 visibility note travels with the response, since what the detectors
+ * can see is bounded by what the capture can see.
+ */
+export interface EngineAnomaly {
+  /** Stable dedup key (`ip_conflict:<ip>` / `rogue_dhcp:<ip>`). */
+  key: string;
+  kind: "ip_conflict" | "rogue_dhcp";
+  summary: string;
+  detail: string;
+  confidence: "low" | "medium" | "high";
+  /** RFC3339; `first_at` is when the finding was raised, not first binding. */
+  first_at: string;
+  last_at: string;
+  /** How many times the finding re-fired since `first_at`. */
+  count: number;
+  evidence: EngineAnomalyEvidence;
+}
+
+/**
+ * Evidence payloads, keyed by kind: ip_conflict carries {ip, mac_a, mac_b};
+ * rogue_dhcp carries {assigned_ip, server_mac_a, server_mac_b, client_mac}.
+ * Both carry observed_via ("engine_capture"). Fields are optional because
+ * the two kinds carry disjoint sets; readers pick the fields their kind has.
+ */
+export interface EngineAnomalyEvidence {
+  ip?: string;
+  mac_a?: string;
+  mac_b?: string;
+  assigned_ip?: string;
+  server_mac_a?: string;
+  server_mac_b?: string;
+  client_mac?: string;
+  observed_via?: string;
+}
+
+/** Response envelope of GET /v1/anomalies. */
+export interface EngineAnomaliesResponse {
+  anomalies: EngineAnomaly[];
+  count: number;
+  visibility_note: string;
+}
+
 export class EngineClient {
   private readonly baseUrl: string | null;
   private readonly token: string | null;
@@ -305,5 +351,15 @@ export class EngineClient {
    */
   async flows(limit = 5000): Promise<EngineFlowsResponse> {
     return this.request<EngineFlowsResponse>("GET", `/v1/flows?limit=${limit}`);
+  }
+
+  /**
+   * Anomaly findings from the current capture session (GET /v1/anomalies,
+   * Phase 5). The security loop polls this and folds findings into the
+   * alert model; the engine's ring is per-session and never persists, so
+   * the loop's alerts (SQLite) are what survive a restart.
+   */
+  async anomalies(): Promise<EngineAnomaliesResponse> {
+    return this.request<EngineAnomaliesResponse>("GET", "/v1/anomalies");
   }
 }

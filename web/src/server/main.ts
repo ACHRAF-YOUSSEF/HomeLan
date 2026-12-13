@@ -16,6 +16,7 @@ import { DnsManager } from "../services/dns-manager";
 import { DnsQueryLogIngest } from "../services/dns-query-log";
 import { DnsPolicyEngine } from "../services/dns-policy";
 import { FlowIngest } from "../services/flow-ingest";
+import { SecurityLoop } from "../services/security-loop";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
@@ -120,6 +121,18 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
         devices: deviceRepo,
     }, { retentionDays: config.flowRetentionDays });
 
+    // Security loop (commit Y): engine anomaly findings, DNS heuristics over
+    // the query mirror, and curated suspicious-service findings all fold
+    // into the alert model on one timer. The engine sections no-op while the
+    // engine is unconfigured; the local sections always run.
+    const securityLoop = new SecurityLoop(engine, {
+        alerts: alertRepo,
+        devices: deviceRepo,
+        dnsQueries,
+        seeds: services,
+        onAlertRaised: (alert) => hub.broadcast("alert_updated", alert),
+    });
+
     // Schedule executor is injected after ControlService because the two are
     // mutually dependent; wire the callback through a mutable holder.
     let control: ControlService | null = null;
@@ -139,7 +152,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, trafficFlows, captureSources, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, schedules },
         bootstrapped,
     };
 }
@@ -418,6 +431,10 @@ ctx.dnsPolicyEngine.start();
 // Start the traffic-flow mirror loop (commit U). It no-ops while the engine
 // is unconfigured and only ingests flows while an actual capture is running.
 ctx.flowIngest.start();
+// Start the security loop (commit Y). The engine section no-ops while the
+// engine is unconfigured; the DNS and suspicious-service sections read local
+// SQLite and always run.
+ctx.securityLoop.start();
 if (ctx.dnsManager.configured) {
     console.log(`[portwatch] DNS query-log mirror active (retention ${ctx.config.dnsQueryRetentionDays} day(s))`);
     console.log(
@@ -443,6 +460,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         ctx.dnsIngest.stop(); // the mirror loop is dashboard-local
         ctx.dnsPolicyEngine.stop(); // likewise the reconcile timer
         ctx.flowIngest.stop(); // likewise the flow-mirror loop
+        ctx.securityLoop.stop(); // likewise the security loop
         ctx.hub.stop(); // close live sockets with a proper 1001 first
         server.stop(true);
         process.exit(0);

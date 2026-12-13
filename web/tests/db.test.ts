@@ -55,11 +55,11 @@ describe("migrations", () => {
     test("a fresh database gets the full schema (Phases 1–5), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(9);
+        expect(applied).toBe(10);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(9);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect(ledger).toHaveLength(10);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
@@ -130,7 +130,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(6); // 004 + 005 + 006 + 007 + 008 + 009 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(7); // 004 + 005 + 006 + 007 + 008 + 009 + 010 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -149,6 +149,21 @@ describe("Categories & service seeds (commit L)", () => {
         expect(() =>
             db.query("INSERT INTO device_identities (device_id, kind, value, observation_source) VALUES ('ghost', 'ip', '10.9.9.9', 'scan')").run(),
         ).toThrow();
+    });
+
+    test("010 flags exactly the curated suspicious TCP seeds", () => {
+        const db = freshDb();
+        // Tight curation: plaintext remote login (telnet), plaintext-credential
+        // file transfer (ftp), legacy Windows sharing (netbios-ssn), legacy
+        // weak crypto (pptp), and the unauthenticated-by-default docker
+        // daemon. Normal LAN services (smb, rdp, mongodb, vnc, nfs, ipmi,
+        // msrpc) stay unflagged — the detector must not cry wolf.
+        const flagged = db
+            .query("SELECT port, protocol FROM service_seeds WHERE suspicious = 1 ORDER BY port")
+            .all() as Array<{ port: number; protocol: string }>;
+        expect(flagged.map((row) => row.port)).toEqual([21, 23, 139, 1723, 2375]);
+        // open_ports is a TCP scan result, so only TCP seeds can ever matter.
+        expect(flagged.every((row) => row.protocol === "tcp")).toBe(true);
     });
 
     test("the category CHECK accepts the Phase 2 vocabulary and rejects anything else", () => {
@@ -306,7 +321,7 @@ describe("AlertRepo (commit M)", () => {
         db.query("INSERT INTO alerts (kind, device_id, message, status, created_at) VALUES ('unknown_device', 'dev-legacy', 'open one', 'open', '2026-01-01T00:00:00.000Z')").run();
         db.query("INSERT INTO alerts (kind, device_id, message, status, created_at, dismissed_at) VALUES ('unknown_device', 'dev-legacy-2', 'dismissed one', 'dismissed', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // 009 remains
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(2); // 009 + 010 remain
 
         const rows = db.query("SELECT * FROM alerts ORDER BY id").all() as Array<Record<string, unknown>>;
         expect(rows).toHaveLength(2);
@@ -578,7 +593,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(7); // 003 + 004 + 005 + 006 + 007 + 008 + 009 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(8); // 003 + 004 + 005 + 006 + 007 + 008 + 009 + 010 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([

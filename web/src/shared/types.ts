@@ -209,6 +209,9 @@ export interface AlertRecord {
   detector: string;
   /** Structured proof the detector saw, parsed from evidence_json. */
   evidence: Record<string, unknown> | null;
+  /** Stable dedup key (detector-defined); null for legacy rows raised
+   *  before the dedup model (migration 009). */
+  dedupKey: string | null;
   status: AlertStatus;
   createdAt: string;
   acknowledgedAt: string | null;
@@ -316,6 +319,12 @@ export interface ServiceSeed {
   protocol: "tcp" | "udp";
   name: string;
   description: string;
+  /**
+   * Curated risk flag (migration 010): this service's exposure on the LAN
+   * is worth a suspicious-service alert. A hint for the detector, never
+   * proof of what runs on the port.
+   */
+  suspicious: boolean;
 }
 
 export type DeviceGroup = { id: string; name: string; memberIps: string[] };

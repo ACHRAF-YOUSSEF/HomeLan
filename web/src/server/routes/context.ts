@@ -15,6 +15,7 @@ import type { UserRole } from "../../shared/types";
 import type { AlertRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, TrafficFlowRepo, CaptureSourceRepo } from "../../db/repos";
 import type { DnsPolicyEngine } from "../../services/dns-policy";
 import type { FlowIngest } from "../../services/flow-ingest";
+import type { SecurityLoop } from "../../services/security-loop";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
@@ -50,6 +51,9 @@ export interface AppContext {
     dnsPolicyEngine: DnsPolicyEngine;
     /** Traffic-flow mirror ingestion + retention (commit U, migration 008). */
     flowIngest: FlowIngest;
+    /** Security loop (commit Y): engine anomalies, DNS heuristics and
+     *  suspicious-service findings folded into the alert model. */
+    securityLoop: SecurityLoop;
     /** The mirror's read side: aggregated flows (commit V builds on this). */
     trafficFlows: TrafficFlowRepo;
     /** Registry of capture sources Homelan has actually talked to. */

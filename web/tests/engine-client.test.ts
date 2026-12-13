@@ -107,6 +107,41 @@ describe("EngineClient endpoints", () => {
     const got = await client().watchStart({ subnet: "192.168.1.0/24", intervalSeconds: 5, timeoutSeconds: 2 });
     expect(got.phase).toBe("running");
   });
+
+  test("anomalies GETs the anomaly feed and passes the envelope through", async () => {
+    const payload = {
+      anomalies: [
+        {
+          key: "ip_conflict:192.168.1.5",
+          kind: "ip_conflict",
+          summary: "two MAC addresses claimed 192.168.1.5 within 10 minutes",
+          detail: "…",
+          confidence: "medium",
+          first_at: "2026-12-13T10:00:00.000Z",
+          last_at: "2026-12-13T10:01:00.000Z",
+          count: 2,
+          evidence: {
+            ip: "192.168.1.5",
+            mac_a: "aa:bb:cc:dd:ee:ff",
+            mac_b: "11:22:33:44:55:66",
+            observed_via: "engine_capture",
+          },
+        },
+      ],
+      count: 1,
+      visibility_note: "datalink capture sees broadcast/multicast and this host's own unicast only",
+    };
+    mockFetch((call) => {
+      expect(call.method).toBe("GET");
+      expect(call.url).toBe(`${BASE}/v1/anomalies`);
+      return jsonResponse(payload);
+    });
+    const got = await client().anomalies();
+    expect(got.count).toBe(1);
+    expect(got.anomalies[0].key).toBe("ip_conflict:192.168.1.5");
+    expect(got.anomalies[0].confidence).toBe("medium");
+    expect(got.visibility_note).toBe(payload.visibility_note);
+  });
 });
 
 describe("EngineClient failure modes", () => {

@@ -432,7 +432,8 @@ export class GroupRepo {
 // ---------------------------------------------------------------------------
 // Service seeds (commit L): well-known port → service-name pairs used to
 // label open ports in the UI. Read-only reference data, seeded by migration
-// 004 — labels only, never proof of what runs on a port.
+// 004 — labels only, never proof of what runs on a port. Migration 010 adds
+// the curated `suspicious` flag the security loop's service detector reads.
 // ---------------------------------------------------------------------------
 
 export class ServiceSeedRepo {
@@ -440,13 +441,14 @@ export class ServiceSeedRepo {
 
   list(): ServiceSeed[] {
     const rows = this.db
-      .query("SELECT port, protocol, name, description FROM service_seeds ORDER BY port, protocol")
-      .all() as Array<{ port: number; protocol: string; name: string; description: string }>;
+      .query("SELECT port, protocol, name, description, suspicious FROM service_seeds ORDER BY port, protocol")
+      .all() as Array<{ port: number; protocol: string; name: string; description: string; suspicious: number }>;
     return rows.map((row) => ({
       port: row.port,
       protocol: row.protocol as ServiceSeed["protocol"],
       name: row.name,
       description: row.description,
+      suspicious: row.suspicious === 1,
     }));
   }
 }
@@ -475,6 +477,7 @@ interface AlertRow {
   confidence: string | null;
   detector: string;
   evidence_json: string | null;
+  dedup_key: string | null;
   status: string;
   created_at: string;
   acknowledged_at: string | null;
@@ -482,7 +485,7 @@ interface AlertRow {
 }
 
 const ALERT_SELECT = `SELECT a.id, a.kind, a.device_id, d.ip AS device_ip, a.target_label, a.message,
-       a.confidence, a.detector, a.evidence_json, a.status, a.created_at, a.acknowledged_at, a.dismissed_at
+       a.confidence, a.detector, a.evidence_json, a.dedup_key, a.status, a.created_at, a.acknowledged_at, a.dismissed_at
 FROM alerts a LEFT JOIN devices d ON d.id = a.device_id`;
 
 function rowToAlert(row: AlertRow): AlertRecord {
@@ -496,6 +499,7 @@ function rowToAlert(row: AlertRow): AlertRecord {
     confidence: row.confidence as AlertRecord["confidence"],
     detector: row.detector,
     evidence: row.evidence_json === null ? null : (JSON.parse(row.evidence_json) as Record<string, unknown>),
+    dedupKey: row.dedup_key,
     status: row.status as AlertRecord["status"],
     createdAt: row.created_at,
     acknowledgedAt: row.acknowledged_at,
@@ -994,6 +998,20 @@ export interface DnsQueryRecord {
   at: string;
 }
 
+/**
+ * A query row narrowed for the security loop's DNS heuristics (commit Y):
+ * just the fields the detectors evaluate, so a window scan never parses the
+ * answers/rules JSON of thousands of rows.
+ */
+export interface DnsHeuristicRow {
+  clientIp: string;
+  clientDeviceId: string | null;
+  clientName: string | null;
+  domain: string;
+  responseStatus: string;
+  at: string;
+}
+
 interface DnsQueryRow {
   id: number;
   provider: string;
@@ -1126,6 +1144,42 @@ export class DnsQueryRepo {
 
   count(): number {
     return (this.db.query("SELECT count(*) AS n FROM dns_queries").get() as { n: number }).n;
+  }
+
+  /**
+   * The raw window the security loop's DNS heuristics evaluate (commit Y):
+   * every query at or after `sinceIso`, newest first, capped. Narrower than
+   * {@link list} on purpose — the detectors need client/domain/status only.
+   * The cap keeps a pathological window bounded (a single tunneling client
+   * can outpace retention); a capped read still carries the volume signal,
+   * because the newest `limit` rows of a ≥ limit window are exactly what the
+   * detectors count.
+   */
+  windowRows(options: { sinceIso: string; limit: number }): DnsHeuristicRow[] {
+    const rows = this.db
+      .query(
+        `SELECT client_ip, client_device_id, client_name, domain, response_status, at
+           FROM dns_queries
+          WHERE at >= ?
+          ORDER BY at DESC, id DESC
+          LIMIT ?`,
+      )
+      .all(options.sinceIso, options.limit) as Array<{
+      client_ip: string;
+      client_device_id: string | null;
+      client_name: string | null;
+      domain: string;
+      response_status: string;
+      at: string;
+    }>;
+    return rows.map((row) => ({
+      clientIp: row.client_ip,
+      clientDeviceId: row.client_device_id,
+      clientName: row.client_name,
+      domain: row.domain,
+      responseStatus: row.response_status,
+      at: row.at,
+    }));
   }
 
   /**
