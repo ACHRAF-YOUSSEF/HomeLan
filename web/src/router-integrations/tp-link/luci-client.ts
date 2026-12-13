@@ -16,6 +16,9 @@ import type { TpLinkEncryptor } from "./encryptor";
  *    decrypted and re-parsed (`Yl`).
  * 4. Error codes are normalised from `errorCode | error | errorcode |
  *    error_code` (firmware `Ql`). `"timeout"` signals an expired/reset session.
+ * 5. Authenticated requests carry the `sysauth` session cookie captured from
+ *    the login response (`set-cookie`); the router validates reads by cookie +
+ *    stok together (verified live on the Archer AX12).
  */
 
 /** Firmware URL whitelist `tc`: these paths skip encryption even post-login. */
@@ -81,6 +84,8 @@ export interface LuciResponse {
   rawText: string;
   /** errorCode === "timeout" — session was reset/expired (firmware `jl`). */
   sessionExpired: boolean;
+  /** Raw Set-Cookie headers of the response (login issues `sysauth=<token>`). */
+  setCookies: string[];
 }
 
 /** Form-encode a field map exactly like firmware `Fo`/`Us`. */
@@ -103,8 +108,21 @@ function normaliseErrorCode(body: Record<string, unknown>): string {
   return "";
 }
 
+/**
+ * Raw Set-Cookie values of a response. `getSetCookie()` (undici/Node ≥18.14)
+ * is preferred because it never folds multiple cookies into one comma-joined
+ * string; the single-header fallback keeps older runtimes working.
+ */
+function extractSetCookies(response: Response): string[] {
+  const headers = response.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
+  const single = headers.get("set-cookie");
+  return single ? [single] : [];
+}
+
 export class LuciClient {
   private token = "";
+  private cookie = "";
 
   constructor(
     private readonly baseUrl: string,
@@ -118,6 +136,20 @@ export class LuciClient {
 
   get hasToken(): boolean {
     return this.token !== "";
+  }
+
+  /**
+   * Session cookie captured from the login response (`sysauth=<value>`). The
+   * router authenticates encrypted reads by this cookie, not by the URL stok
+   * alone — verified live: stok + correct HMAC but no cookie is answered with
+   * an unprocessed `{"data":""}` envelope.
+   */
+  setCookie(value: string): void {
+    this.cookie = value;
+  }
+
+  get hasCookie(): boolean {
+    return this.cookie !== "";
   }
 
   /**
@@ -140,9 +172,14 @@ export class LuciClient {
 
     let response: Response;
     try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cache-Control": "no-cache",
+      };
+      if (this.cookie) headers.Cookie = this.cookie;
       response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded", "Cache-Control": "no-cache" },
+        headers,
         body: serializeFields(body),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
@@ -151,15 +188,16 @@ export class LuciClient {
     }
 
     const rawText = await response.text();
+    const setCookies = extractSetCookies(response);
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      return { httpStatus: response.status, envelope: null, payload: null, rawText, sessionExpired: false };
+      return { httpStatus: response.status, envelope: null, payload: null, rawText, sessionExpired: false, setCookies };
     }
 
     if (parsed === null || typeof parsed !== "object") {
-      return { httpStatus: response.status, envelope: null, payload: parsed, rawText, sessionExpired: false };
+      return { httpStatus: response.status, envelope: null, payload: parsed, rawText, sessionExpired: false, setCookies };
     }
 
     const envelope = parsed as Record<string, unknown>;
@@ -180,6 +218,6 @@ export class LuciClient {
       }
     }
 
-    return { httpStatus: response.status, envelope, payload, rawText, sessionExpired };
+    return { httpStatus: response.status, envelope, payload, rawText, sessionExpired, setCookies };
   }
 }

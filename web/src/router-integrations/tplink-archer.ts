@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DiagnosticCheck, RouterCapabilities, RouterClientInfo, RouterDiagnosticsReport, RouterFingerprint, TrafficSample } from "../shared/types";
 import type { AccessStateSnapshot, ControlTarget, RouterProvider } from "./types";
 import { RouterError } from "./types";
-import { TpLinkEncryptor } from "./tp-link/encryptor";
+import { TpLinkEncryptor, deriveSecurityProfile } from "./tp-link/encryptor";
 import { LuciClient, TransportError } from "./tp-link/luci-client";
-import { sha256Hex } from "./tp-link/crypto";
+import { rsaEncryptPassword, sha256Hex } from "./tp-link/crypto";
 
 /**
  * TP-Link Archer provider (AX1500 family; validated against a live Archer AX12
@@ -34,7 +34,9 @@ import { sha256Hex } from "./tp-link/crypto";
 /** Pre-auth endpoints used by this provider (all in the firmware whitelist). */
 const EP = {
   auth: "/login?form=auth",
+  keys: "/login?form=keys",
   deviceInfo: "/login?form=get_deviceInfo",
+  deviceConfig: "/device_config?form=config",
   checkInternet: "/login?form=check_internet",
   passwordState: "/login?form=password",
   login: "/login?form=login",
@@ -42,9 +44,15 @@ const EP = {
   fingerprintPage: "/webpages/index.html",
 } as const;
 
-/** Authenticated endpoints whose exact shapes are verified only by probing. */
+/**
+ * Authenticated endpoints and the operations the firmware bundle assigns to
+ * them (`dhcp-tOTPQ8rg.js`: dhcps client list is `load`, dhcps setting is
+ * `read`; `index-*.js`: imb client_list is `read`). The client-list shapes are
+ * verified live; the access-control shapes come from the bundle only.
+ */
 const AUTH_EP = {
   dhcpClients: "/admin/dhcps?form=client",
+  dhcpSetting: "/admin/dhcps?form=setting",
   imbClients: "/admin/imb?form=client_list",
   accessMode: "/admin/access_control?form=mode",
   blackList: "/admin/access_control?form=black_list",
@@ -59,6 +67,8 @@ export interface TpLinkArcherOptions {
   enableAccessControl?: boolean;
   /** Override for diagnostics-only sessions; never persisted by this class. */
   passwordOverride?: string;
+  /** Test seam: encryptor instance (tests inject a capturing signer). */
+  encryptor?: TpLinkEncryptor;
 }
 
 interface AuthSession {
@@ -90,15 +100,22 @@ export class TpLinkArcherProvider implements RouterProvider {
   readonly label = "TP-Link Archer";
 
   private readonly client: LuciClient;
-  private readonly encryptor = new TpLinkEncryptor();
+  private readonly encryptor: TpLinkEncryptor;
   private options: TpLinkArcherOptions;
   private token = "";
   private session: AuthSession | null = null;
   private cachedCapabilities: RouterCapabilities | null = null;
   private fingerprintCache: RouterFingerprint | null = null;
+  /**
+   * Certification list from `/device_config?form=config` (pre-auth whitelist),
+   * or null when it could not be read. Drives the encryptor's security profile
+   * exactly like the firmware's `Br.isSupport`.
+   */
+  private certification: string[] | null = null;
 
   constructor(options: TpLinkArcherOptions) {
     this.options = options;
+    this.encryptor = options.encryptor ?? new TpLinkEncryptor();
     this.client = new LuciClient(options.baseUrl, this.encryptor);
   }
 
@@ -135,15 +152,69 @@ export class TpLinkArcherProvider implements RouterProvider {
       throw this.mapTransport(error, "handshake (login?form=auth) failed");
     }
 
+    // `form=keys` serves the RSA key that encrypts the password field itself
+    // (firmware login builds `password = de(pw, encryptKey)` where
+    // `encryptKey = keys.password`, i.e. the `[n, e]` pair from this endpoint —
+    // distinct from the `form=auth` transport key used for the signature).
+    let passwordKey: { nHex: string; eHex: string };
+    try {
+      const res = await this.client.post(EP.keys, { operation: "read" });
+      const outer = asRecord(res.payload);
+      const inner = asRecord(outer?.data) ?? outer;
+      const arr = inner && Array.isArray(inner.password) ? (inner.password as unknown[]) : null;
+      if (!arr || arr.length < 2 || typeof arr[0] !== "string" || typeof arr[1] !== "string") {
+        throw new RouterError("bad_response", "unexpected /login?form=keys response (no password key)");
+      }
+      passwordKey = { nHex: String(arr[0]), eHex: String(arr[1]) };
+    } catch (error) {
+      throw this.mapTransport(error, "password key (login?form=keys) failed");
+    }
+
     // Firmware Fn(): local login hash seed is SHA256("admin" + password).
     const hash = sha256Hex(`admin${pw}`);
+
+    // The firmware's FEATURE_MAP resolves against the device certification
+    // list (`Br.isSupport`), served by this pre-auth whitelist endpoint: OAEP
+    // vs v1.5 transport signatures, GDPR HMAC read signatures and per-request
+    // hash replacement are all certification-gated. Unavailable certification
+    // keeps the firmware's empty-certification behaviour (v1.5 transport + RSA
+    // reads + stable hash); a certification-gated device then rejects the
+    // login with HTTP 403, which the error below reports honestly.
+    this.certification = null;
+    try {
+      const res = await this.client.post(EP.deviceConfig, { operation: "read" });
+      const record = pickNestedRecord(res.payload, "data") ?? asRecord(res.payload);
+      const cert = record?.certification;
+      if (Array.isArray(cert)) {
+        this.certification = cert.filter((entry): entry is string => typeof entry === "string");
+        this.encryptor.configureSecurity(deriveSecurityProfile(this.certification));
+      }
+    } catch {
+      // certification unavailable — the default profile applies to this attempt
+    }
+
     this.encryptor.init(hash, handshake.seq, handshake.nHex, handshake.eHex);
 
+    // The password field is RSA PKCS#1 v1.5-encrypted with the keys-endpoint
+    // key before the whole body is AES-encrypted (firmware `de()` → static
+    // `cr.encrypt()`); sending plaintext is rejected by the router (HTTP 403).
+    const passwordField = rsaEncryptPassword(pw, passwordKey.nHex, passwordKey.eHex);
+
     let stok: string | null;
+    let sysauth = "";
     try {
-      const res = await this.client.post(EP.login, { password: pw, operation: "login", confirm: true }, { withAesKey: true });
+      // Firmware LocalLogin's first attempt sends {password, operation:"login"}
+      // with NO `confirm` field (`qn()` receives `undefined` and `Fo()` drops
+      // it); `confirm:true` only appears on the retry after a user-conflict
+      // prompt. Reproduce the exact field set — the router validates the whole
+      // encrypted body.
+      const res = await this.client.post(EP.login, { password: passwordField, operation: "login" }, { withAesKey: true });
       if (res.httpStatus === 403) {
-        throw new RouterError("unauthorized", "router rejected the login request (HTTP 403)");
+        const hint =
+          this.certification === null
+            ? " — device certification could not be read, so the security profile (OAEP/HMAC signing) could not be derived"
+            : "";
+        throw new RouterError("unauthorized", `router rejected the login request (HTTP 403)${hint}`);
       }
       const inner = asRecord(res.payload) ?? asRecord(res.envelope);
       stok = pickString(inner?.stok, inner?.token, asRecord(inner?.data)?.stok, asRecord(inner?.data)?.token);
@@ -154,6 +225,17 @@ export class TpLinkArcherProvider implements RouterProvider {
           `login failed${errorCode ? ` (router code: ${errorCode})` : ""} — check the administrator password and whether vercode/one-time-code login is enabled on this unit`,
         );
       }
+      // The router authenticates encrypted reads by the `sysauth` session
+      // cookie set by this response, not by the URL stok alone — verified
+      // live: stok + valid HMAC signature but no cookie is answered with an
+      // unprocessed `{"data":""}` envelope.
+      sysauth = extractSysAuth(res.setCookies);
+      if (!sysauth) {
+        throw new RouterError(
+          "bad_response",
+          "login succeeded but the router issued no sysauth session cookie — authenticated reads cannot work without it (check for a proxy in front of the router)",
+        );
+      }
     } catch (error) {
       throw this.mapTransport(error, "encrypted login (form=login) failed");
     }
@@ -162,6 +244,7 @@ export class TpLinkArcherProvider implements RouterProvider {
     this.session = handshake;
     this.encryptor.setAuthenticated(true);
     this.client.setToken(stok);
+    this.client.setCookie(sysauth);
   }
 
   private mapTransport(error: unknown, context: string): RouterError {
@@ -187,6 +270,7 @@ export class TpLinkArcherProvider implements RouterProvider {
     this.session = null;
     this.encryptor.setAuthenticated(false);
     this.client.setToken("");
+    this.client.setCookie("");
     this.cachedCapabilities = null;
   }
 
@@ -206,9 +290,14 @@ export class TpLinkArcherProvider implements RouterProvider {
 
     // Client discovery: a successful read of either endpoint proves the data
     // exists on this firmware (field-level shape still reported as needs_testing).
-    for (const endpoint of [AUTH_EP.dhcpClients, AUTH_EP.imbClients]) {
+    // Operations follow the firmware bundle: dhcps client list = `load`,
+    // imb client_list = `read`.
+    for (const [endpoint, operation] of [
+      [AUTH_EP.dhcpClients, "load"],
+      [AUTH_EP.imbClients, "read"],
+    ] as const) {
       try {
-        const res = await this.authPost(endpoint, { operation: "read" });
+        const res = await this.authPost(endpoint, { operation });
         if (res && extractClientRows(res) !== null) {
           caps.clients = true;
           break;
@@ -263,7 +352,10 @@ export class TpLinkArcherProvider implements RouterProvider {
   // ------------------------------------------------------------------ clients
 
   async getClients(): Promise<RouterClientInfo[]> {
-    const raw = await this.authPost(AUTH_EP.dhcpClients, { operation: "read" });
+    // Firmware dhcp chunk: the client list is fetched with operation `load`
+    // (`t.load(i)` in dhcp-tOTPQ8rg.js) — verified live, returning rows
+    // `{leasetime, name, macaddr, ipaddr}` (dash-separated uppercase MACs).
+    const raw = await this.authPost(AUTH_EP.dhcpClients, { operation: "load" });
     const rows = extractClientRows(raw);
     if (!rows) {
       throw new RouterError("bad_response", `client list endpoint (${AUTH_EP.dhcpClients}) returned an unexpected shape — run diagnostics to inspect`);
@@ -273,7 +365,7 @@ export class TpLinkArcherProvider implements RouterProvider {
     for (const row of rows) {
       const info: RouterClientInfo = {
         ip: pickString(row.ipaddr, row.ip, row.hostIp, row.lanIp),
-        mac: normalizeMac(pickString(row.mac, row.macAddress, row.hwAddr)),
+        mac: normalizeMac(pickString(row.macaddr, row.mac, row.macAddress, row.hwAddr)),
         name: pickString(row.hostName, row.name, row.hostname, row.deviceName),
         online: toBooleanOrNull(row.online ?? row.status ?? row.isConnected),
         connection: connectionLabel(pickString(row.connType, row.connectionType, row.connectType)),
@@ -429,9 +521,18 @@ export class TpLinkArcherProvider implements RouterProvider {
     let fingerprint: RouterFingerprint | null = null;
     await run("fingerprint", "Management UI fingerprint", async () => {
       const [pageInfo, deviceInfo] = await Promise.allSettled([this.fetchFingerprintPage(), this.probeDeviceInfo()]);
-      if (pageInfo.status === "fulfilled" && pageInfo.value) fingerprint = pageInfo.value;
-      if (deviceInfo.status === "fulfilled" && deviceInfo.value) {
-        fingerprint = { ...fingerprint, ...deviceInfo.value };
+      const page = pageInfo.status === "fulfilled" ? pageInfo.value : null;
+      const info = deviceInfo.status === "fulfilled" ? deviceInfo.value : null;
+      if (page || info) {
+        // Per-field coalesce — a naive object spread would let one probe's
+        // null fields (e.g. get_deviceInfo without firmwareVersion) clobber
+        // values the other probe actually found.
+        fingerprint = {
+          model: info?.model ?? page?.model ?? null,
+          firmwareVersion: page?.firmwareVersion ?? info?.firmwareVersion ?? null,
+          hardwareVersion: page?.hardwareVersion ?? info?.hardwareVersion ?? null,
+          uiType: page?.uiType ?? null,
+        };
       }
       if (!fingerprint || (!fingerprint.model && !fingerprint.firmwareVersion)) {
         return { status: "error", detail: "could not read firmware marker or device info (check reachability)" };
@@ -443,7 +544,8 @@ export class TpLinkArcherProvider implements RouterProvider {
     // 2. Pre-auth handshake prerequisites.
     await run("preauth_keys", "RSA key exchange endpoint (login?form=keys)", async () => {
       const res = await this.client.post("/login?form=keys", { operation: "read" });
-      const record = asRecord(res.payload);
+      // The router nests the payload under `data` (verified live).
+      const record = pickNestedRecord(res.payload, "data") ?? asRecord(res.payload);
       if (res.httpStatus === 200 && record) return { status: "verified", detail: `mode=${String(record.mode ?? "?")}, exponent=${String((record.password as unknown[] | undefined)?.[1] ?? "?")} returned` };
       return { status: res.httpStatus === 200 ? "needs_testing" : "error", detail: `HTTP ${res.httpStatus}` };
     });
@@ -463,7 +565,8 @@ export class TpLinkArcherProvider implements RouterProvider {
 
     await run("vercode_state", "Vercode / one-time-code state (login?form=password)", async () => {
       const res = await this.client.post(EP.passwordState, { operation: "read" });
-      const record = asRecord(res.payload);
+      // The router nests the payload under `data` (verified live).
+      const record = pickNestedRecord(res.payload, "data") ?? asRecord(res.payload);
       if (record && "enable_rec" in record) {
         const enabled = Boolean(record.enable_rec);
         return {
@@ -517,20 +620,47 @@ export class TpLinkArcherProvider implements RouterProvider {
       checks.push({ requiresAuth: true, ...check });
     };
 
-    // Client list endpoints — existence verified by probing; exact field names
-    // are marked needs_testing until a real device confirms the mapping.
-    for (const [id, endpoint] of [["clients_dhcp", AUTH_EP.dhcpClients], ["clients_imb", AUTH_EP.imbClients]] as const) {
+    // Client list endpoints. Operations follow the firmware bundle: the dhcps
+    // client list uses `load` (dhcp chunk `t.load(i)`), imb client_list uses
+    // `read` (`$.read(Je)`). The dhcps row fields (ipaddr/macaddr/name/
+    // leasetime) are mapped from the bundle AND were confirmed live, so a
+    // successful parse with those fields reports `verified`; imb stays
+    // needs_testing (bundle-only knowledge).
+    for (const [id, endpoint, operation, fieldVerified] of [
+      ["clients_dhcp", AUTH_EP.dhcpClients, "load", true],
+      ["clients_imb", AUTH_EP.imbClients, "read", false],
+    ] as const) {
       try {
-        const res = await this.client.post(endpoint, { operation: "read" });
+        const res = await this.client.post(endpoint, { operation });
         const rows = extractClientRows(res.payload ?? res.envelope);
         if (rows) {
-          push({ id, label: `Client list (${endpoint})`, status: "needs_testing", detail: `${rows.length} entr(ies) returned; field-level mapping needs confirmation against the device`, httpStatus: res.httpStatus });
+          const first = rows[0] as Record<string, unknown>;
+          const mapped =
+            pickString(first.ipaddr, first.ip) !== null && normalizeMac(pickString(first.macaddr, first.mac, first.macAddress)) !== null;
+          push({
+            id,
+            label: `Client list (${endpoint})`,
+            status: fieldVerified && res.httpStatus === 200 && mapped ? "verified" : "needs_testing",
+            detail: fieldVerified
+              ? `${rows.length} entr(ies) returned; ipaddr/macaddr/name mapping confirmed against this device`
+              : `${rows.length} entr(ies) returned; field-level mapping needs confirmation against the device`,
+            httpStatus: res.httpStatus,
+          });
         } else {
           push({ id, label: `Client list (${endpoint})`, status: res.httpStatus === 200 ? "needs_testing" : "error", detail: rows === null ? "response shape not recognised" : undefined, httpStatus: res.httpStatus });
         }
       } catch (error) {
         push({ id, label: `Client list (${endpoint})`, status: "error", detail: error instanceof Error ? error.message : String(error), httpStatus: null });
       }
+    }
+
+    // DHCP server settings — reachability probe with the `read` operation
+    // (verified live); field semantics stay needs_testing.
+    try {
+      const res = await this.client.post(AUTH_EP.dhcpSetting, { operation: "read" });
+      push({ id: "dhcp_setting", label: `DHCP settings (${AUTH_EP.dhcpSetting})`, status: res.httpStatus === 200 ? "needs_testing" : "error", detail: res.httpStatus === 200 ? "endpoint reachable (read-only probe); field semantics unconfirmed" : `HTTP ${res.httpStatus}`, httpStatus: res.httpStatus });
+    } catch (error) {
+      push({ id: "dhcp_setting", label: `DHCP settings (${AUTH_EP.dhcpSetting})`, status: "error", detail: error instanceof Error ? error.message : String(error), httpStatus: null });
     }
 
     // Access-control read side.
@@ -589,8 +719,12 @@ export class TpLinkArcherProvider implements RouterProvider {
       const response = await fetch(`${this.options.baseUrl.replace(/\/$/, "")}${EP.fingerprintPage}`, { signal: AbortSignal.timeout(5_000) });
       if (!response.ok) return null;
       const html = await response.text();
-      const version = /version=([^"&\s]+)/.exec(html)?.[1] ?? null;
-      const uiType = /ui-type=([^"&\s]+)/.exec(html)?.[1] ?? null;
+      // Two marker shapes observed across probe runs: the current firmware
+      // serves separate `<meta name="version" content="...">` tags, while the
+      // `version=...&ui-type=...` query-string form (inside a content
+      // attribute) appears on other builds — try both.
+      const version = /<meta name="version" content="([^"]+)"/.exec(html)?.[1] ?? /version=([^"&\s]+)/.exec(html)?.[1] ?? null;
+      const uiType = /<meta name="ui-type" content="([^"]+)"/.exec(html)?.[1] ?? /ui-type=([^"&\s]+)/.exec(html)?.[1] ?? null;
       const hardware = /hardware[_-]?rev[^a-zA-Z0-9.]+([A-Za-z0-9._-]+)/i.exec(html)?.[1] ?? null;
       if (!version && !uiType) return null;
       return { firmwareVersion: version, uiType, hardwareVersion: hardware };
@@ -622,6 +756,19 @@ export class TpLinkArcherProvider implements RouterProvider {
 function pickNestedRecord(value: unknown, key: string): Record<string, unknown> | null {
   const record = asRecord(value);
   return record && asRecord(record[key]) ? asRecord(record[key]) : null;
+}
+
+/**
+ * Extracts the `sysauth=<value>` cookie pair from raw Set-Cookie headers of
+ * the login response. The full name=value pair is what must go back in the
+ * `Cookie` header (verified live: `Cookie: sysauth=<value>`).
+ */
+function extractSysAuth(setCookies: string[]): string {
+  for (const cookie of setCookies) {
+    const match = /^sysauth=[^;\s]+/.exec(cookie.trim());
+    if (match) return match[0];
+  }
+  return "";
 }
 
 function readErrorCode(body: Record<string, unknown> | null): string {

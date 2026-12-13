@@ -83,15 +83,21 @@ No test requires a live device or router (audit §20).
 
 ## Environment-blocked items carried from earlier phases
 
-- TP-Link AX1500 diagnostics + write-path verification (Phase 6, commit
-  AD) — user committed to sharing URL + credentials; not yet provided.
-  Read-only diagnostics only until reads verify on real hardware (§17.1).
+- ~~TP-Link diagnostics + write-path verification (Phase 6, commit AD)~~
+  **Resolved 2026-12-13** — the operator shared URL + credentials; the
+  protocol was reverse-engineered from the router's own bundle and verified
+  live through the adapter (OAEP login, GDPR HMAC reads, REPLACE_HASH,
+  sysauth cookie auth, `load` operation). Reads now verify in-code
+  (§17.1 satisfied): full protocol notes in `docs/tp-link-verification.md`.
+  The write path stays gated behind the `enableFirewallControl` opt-in and
+  §17.3's approval flow — the opt-in proposal is unblocked and awaits the
+  operator's explicit decision.
 - Real-LAN office inventory accuracy (Phase 6 exit criterion).
 
 ## Next
 
-- **User-side (the only unblockers):** identify the ZKTeco model (and
-  share the TP-Link URL/credentials when ready).
+- **User-side (the only unblockers):** identify the ZKTeco model; decide
+  whether to enable the TP-Link router-write opt-in (reads are verified).
 - **When a model is identified:** implement the adapter against its
   documented protocol, wire `pullRecords` into a sync path with ref-based
   dedup (the repo is deliberately a dumb sink — dedup is the sync's job),
