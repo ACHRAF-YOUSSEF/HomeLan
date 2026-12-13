@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { OFFICE_PORT_PRESET, officeHintsFor, officeRolesFor } from "../src/shared/office-services";
+import { OFFICE_PORT_PRESET, deriveOfficeResources, officeHintsFor, officeRolesFor } from "../src/shared/office-services";
+import type { DeviceRecord } from "../src/shared/types";
 
 /**
  * Office preset + suggestion logic (Phase 6, commit AB). Pure functions:
@@ -67,5 +68,55 @@ describe("officeRolesFor", () => {
         expect(suggestions).toContain("database / data store");
         expect(suggestions).toContain("SSH host");
         expect(roles).toHaveLength(4); // no remote-desktop claim without 3389/5900
+    });
+});
+
+describe("deriveOfficeResources", () => {
+    const device = (ip: string, openPorts: number[] | null, overrides: Partial<DeviceRecord> = {}): DeviceRecord => ({
+        ip,
+        hostname: null,
+        mac: null,
+        name: null,
+        category: "unknown",
+        trusted: false,
+        firstSeen: "2026-01-01T00:00:00Z",
+        lastSeen: "2026-01-02T00:00:00Z",
+        reachable: true,
+        connectionStatus: "online",
+        internetAccess: "unknown",
+        openPorts,
+        ...overrides,
+    });
+
+    test("only devices with open preset ports become resources", () => {
+        const resources = deriveOfficeResources([
+            device("10.0.0.5", [9100, 631, 80]), // printer ports + an unrelated port
+            device("10.0.0.6", [80, 443]), // no office ports → not a resource
+            device("10.0.0.7", null), // never probed → not a resource
+            device("10.0.0.8", []), // probed, nothing open → not a resource
+        ]);
+        expect(resources).toHaveLength(1);
+        expect(resources[0].ip).toBe("10.0.0.5");
+        expect(resources[0].officePorts).toEqual([631, 9100]); // preset ports only, sorted
+        expect(resources[0].roles[0].suggestion).toBe("printer");
+    });
+
+    test("the operator's category passes through untouched; suggestions never categorize", () => {
+        const resources = deriveOfficeResources([device("10.0.0.5", [445], { category: "server", name: "vault", hostname: "vault.lan", trusted: true })]);
+        expect(resources[0].category).toBe("server");
+        expect(resources[0].name).toBe("vault");
+        expect(resources[0].hostname).toBe("vault.lan");
+        expect(resources[0].trusted).toBe(true);
+    });
+
+    test("strongest evidence first, IPv4 order breaks ties", () => {
+        const resources = deriveOfficeResources([
+            device("10.0.0.9", [22]), // 1 role (SSH host)
+            device("10.0.0.2", [631, 9100]), // 1 role (printer) — tie on count
+            device("10.0.0.3", [445, 3306, 22]), // 3 roles: file server + database + SSH
+        ]);
+        expect(resources[0].ip).toBe("10.0.0.3"); // most roles
+        expect(resources[1].ip).toBe("10.0.0.2"); // tie on role count → lower IP first
+        expect(resources[2].ip).toBe("10.0.0.9");
     });
 });

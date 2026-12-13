@@ -334,6 +334,27 @@ export interface OfficeProbeResult {
   hosts: OfficeProbeHostResult[];
 }
 
+/**
+ * One office resource (Phase 6, commit AC): a device whose open ports
+ * intersect the office preset, with the suggestions those ports evidence.
+ * Derived at read time from the registry — nothing here is stored as a
+ * categorization, and `category` is shown exactly as the operator left it.
+ */
+export interface OfficeResource {
+  ip: string;
+  hostname: string | null;
+  name: string | null;
+  category: DeviceCategory;
+  trusted: boolean;
+  /** Aggregated role suggestions with their evidence ports (never auto-applied). */
+  roles: OfficeRoleSuggestion[];
+  /** Per-port hints for the open office ports. */
+  hints: OfficeServiceHint[];
+  /** The device's open ports that fall inside the office preset. */
+  officePorts: number[];
+  lastSeen: string;
+}
+
 // ---------------------------------------------------------------------------
 // History (mirrors the Rust history.json document)
 // ---------------------------------------------------------------------------

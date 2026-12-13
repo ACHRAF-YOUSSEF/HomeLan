@@ -681,6 +681,17 @@ describe("RBAC", () => {
         // Office probing is operational: a viewer may not start it.
         const officeProbe = await fetch(`${rbacBase}/api/v1/office/probe`, { method: "POST", headers, body: "{}" });
         expect(officeProbe.status).toBe(403);
+
+        // The office inventory read is viewer-level and honest: devices the
+        // suite created carry no open-port evidence, so nothing is a
+        // resource — an empty list, never a fabricated one.
+        const officeRead = await fetch(`${rbacBase}/api/v1/office/resources`, { headers });
+        expect(officeRead.status).toBe(200);
+        const officeBody = await officeRead.json() as { data: { resources: Array<{ ip: string; officePorts: number[] }> } };
+        expect(Array.isArray(officeBody.data.resources)).toBe(true);
+        for (const resource of officeBody.data.resources) {
+            expect(resource.officePorts.length).toBeGreaterThan(0);
+        }
     });
 
     test("operator may run operational writes but not configure the router", async () => {

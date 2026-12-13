@@ -1,3 +1,5 @@
+import type { DeviceRecord, OfficeResource } from "./types";
+
 /**
  * Office service preset (Phase 6, commit AB): the curated port list the
  * office probe scans, plus the port → service knowledge that turns open
@@ -84,4 +86,46 @@ export function officeRolesFor(openPorts: number[]): OfficeRoleSuggestion[] {
         if (evidencePorts.length > 0) matches.push({ suggestion: group.suggestion, evidencePorts });
     }
     return matches.sort((a, b) => b.evidencePorts.length - a.evidencePorts.length);
+}
+
+/** Compares two dotted IPv4 strings octet by octet (stable display order). */
+function compareIpv4(a: string, b: string): number {
+    const pa = a.split(".").map(Number);
+    const pb = b.split(".").map(Number);
+    for (let i = 0; i < 4; i++) {
+        const oa = pa[i] ?? 0;
+        const ob = pb[i] ?? 0;
+        if (oa !== ob) return oa - ob;
+    }
+    return 0;
+}
+
+/**
+ * Derives the office resource list (commit AC) from the device registry:
+ * every device with at least one open preset port becomes a resource
+ * carrying its evidence-backed suggestions. Pure function — the route
+ * feeds it the store's devices, tests feed it fixtures. Devices without
+ * office ports are not resources; their other open ports are none of this
+ * view's business.
+ */
+export function deriveOfficeResources(devices: readonly DeviceRecord[]): OfficeResource[] {
+    const preset = new Set(OFFICE_PORT_PRESET);
+    const resources: OfficeResource[] = [];
+    for (const device of devices) {
+        const officePorts = (device.openPorts ?? []).filter((port) => preset.has(port)).sort((a, b) => a - b);
+        if (officePorts.length === 0) continue;
+        resources.push({
+            ip: device.ip,
+            hostname: device.hostname ?? null,
+            name: device.name ?? null,
+            category: device.category,
+            trusted: device.trusted,
+            roles: officeRolesFor(officePorts),
+            hints: officeHintsFor(officePorts),
+            officePorts,
+            lastSeen: device.lastSeen,
+        });
+    }
+    // Strongest office evidence first, then IPv4 order for stability.
+    return resources.sort((a, b) => b.roles.length - a.roles.length || compareIpv4(a.ip, b.ip));
 }

@@ -1,5 +1,5 @@
 import type { OfficeProbeHostResult, OfficeProbeResult } from "../../shared/types";
-import { OFFICE_PORT_PRESET, officeHintsFor, officeRolesFor } from "../../shared/office-services";
+import { OFFICE_PORT_PRESET, deriveOfficeResources, officeHintsFor, officeRolesFor } from "../../shared/office-services";
 import { EngineError } from "../../services/engine-client";
 import type { AppContext } from "./context";
 import { actorOf } from "./context";
@@ -62,6 +62,17 @@ function errorMessage(error: unknown): string {
     if (error instanceof EngineError) return error.message;
     if (error instanceof Error) return error.message;
     return String(error);
+}
+
+/**
+ * GET /api/office/resources — the office inventory (viewer-level via the
+ * GET rule): every known device with at least one open office-preset port,
+ * with the suggestions those ports evidence. Derived at read time from the
+ * registry — nothing is stored as a categorization, and a device's category
+ * is returned exactly as the operator left it.
+ */
+export function handleOfficeResources(ctx: AppContext): Response {
+    return jsonResponse({ resources: deriveOfficeResources(ctx.store.list()) });
 }
 
 /** POST /api/office/probe — probe hosts for office services (operator). */

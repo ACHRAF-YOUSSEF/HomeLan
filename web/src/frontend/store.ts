@@ -1,5 +1,5 @@
 import type {
-    AlertRecord, AnnouncementRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, SecurityStatusResponse, ServiceSeed, TrafficStatus, UserRole, WatchStatus,
+    AlertRecord, AnnouncementRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, OfficeProbeResult, OfficeResource, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, SecurityStatusResponse, ServiceSeed, TrafficStatus, UserRole, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -36,6 +36,9 @@ export interface AppState {
     announcements: AnnouncementRecord[];
     /** The signed-in user's role; null until the auth check lands. */
     role: UserRole | null;
+    /** Office resources derived from open office ports (commit AC);
+     *  null until the first fetch lands. */
+    officeResources: OfficeResource[] | null;
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -57,6 +60,7 @@ class Store {
         security: null,
         announcements: [],
         role: null,
+        officeResources: null,
         liveConnected: false,
         lastScanReport: null,
     };
@@ -153,7 +157,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic, security, announcements, me] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic, security, announcements, officeResources, me] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -168,6 +172,7 @@ class Store {
             this.request<TrafficStatus>("/api/v1/traffic/status"),
             this.request<SecurityStatusResponse>("/api/v1/security/status"),
             this.request<{ announcements: AnnouncementRecord[] }>("/api/v1/announcements"),
+            this.request<{ resources: OfficeResource[] }>("/api/v1/office/resources"),
             this.request<{ authenticated: boolean; username: string | null; role: UserRole | null }>("/api/v1/auth/check"),
         ]);
 
@@ -190,6 +195,7 @@ class Store {
         assign(traffic, (v) => { this.state.traffic = v; });
         assign(security, (v) => { this.state.security = v; });
         assign(announcements, (v) => { this.state.announcements = v.announcements ?? []; });
+        assign(officeResources, (v) => { this.state.officeResources = v.resources ?? []; });
         assign(me, (v) => { this.state.role = v.role; });
 
         this.bootstrapped = true;
@@ -269,6 +275,9 @@ class Store {
             }
             case "inventory_changed":
                 void this.refreshDevices();
+                // Open-port evidence may have moved a device in or out of
+                // the office inventory — keep the derived list honest too.
+                void this.refreshOfficeResources();
                 break;
             case "alert_updated":
                 this.upsertAlert(frame.payload as AlertRecord);
@@ -375,6 +384,31 @@ class Store {
             this.state.announcements = v.announcements ?? [];
             this.notify({ type: "announcements" });
         } catch { /* keep last known list */ }
+    }
+
+    /** Pull the derived office inventory (probes and scans change it out-of-band). */
+    async refreshOfficeResources(): Promise<void> {
+        try {
+            const v = await this.request<{ resources: OfficeResource[] }>("/api/v1/office/resources");
+            this.state.officeResources = v.resources ?? [];
+            this.notify({ type: "office_resources" });
+        } catch { /* keep last known list */ }
+    }
+
+    /**
+     * Runs an office probe (operator/admin — the server enforces the gate
+     * regardless). With hosts, those are probed; without, every known
+     * device. The probe may persist open-port evidence, so both derived
+     * views are re-pulled afterwards; the raw result is returned for the
+     * caller's summary.
+     */
+    async probeOffice(hosts?: string[]): Promise<OfficeProbeResult> {
+        const result = await this.request<OfficeProbeResult>("/api/v1/office/probe", {
+            method: "POST",
+            body: hosts && hosts.length > 0 ? { hosts } : {},
+        });
+        await Promise.all([this.refreshDevices(), this.refreshOfficeResources()]);
+        return result;
     }
 
     /** Re-pull server-side state after an SSE reconnect (missed broadcasts). */

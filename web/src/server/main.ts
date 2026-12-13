@@ -364,6 +364,7 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
         }
         case "office": {
             const sub = segments[2];
+            if (method === "GET" && sub === "resources" && !segments[3]) return office.handleOfficeResources(scoped);
             if (method === "POST" && sub === "probe" && !segments[3]) return office.handleOfficeProbe(request, scoped);
             break;
         }
