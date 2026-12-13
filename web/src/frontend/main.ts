@@ -9,15 +9,15 @@ import { ShieldCheck, Waypoints } from "lucide";
 const VIEWS: Record<string, ViewModule> = {};
 
 async function registerViews(): Promise<void> {
-    const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, dns, dnsPolicies, traffic, audit] =
+    const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, dns, dnsPolicies, traffic, security, audit] =
         await Promise.all([
             import("./views/overview"), import("./views/devices"), import("./views/scanner"),
             import("./views/ports"), import("./views/management"), import("./views/bandwidth"),
             import("./views/topology"), import("./views/monitoring"), import("./views/history"),
             import("./views/router"), import("./views/dns"), import("./views/dns-policies"),
-            import("./views/traffic"), import("./views/audit"),
+            import("./views/traffic"), import("./views/security"), import("./views/audit"),
         ]);
-    for (const mod of [overview.default, devices.default, scanner.default, ports.default, management.default, bandwidth.default, topology.default, monitoring.default, history.default, router.default, dns.default, dnsPolicies.default, traffic.default, audit.default]) {
+    for (const mod of [overview.default, devices.default, scanner.default, ports.default, management.default, bandwidth.default, topology.default, monitoring.default, history.default, router.default, dns.default, dnsPolicies.default, traffic.default, security.default, audit.default]) {
         VIEWS[mod.id] = mod;
     }
 }
@@ -55,15 +55,21 @@ function renderApp(root: HTMLElement): void {
 }
 
 function renderSidebar(activeId: string): string {
-    // Unknown-device alerts (commit M) badge the Devices entry: the count
-    // of open alerts, so an unclassified device is visible from any view.
-    const openAlerts = store.state.alerts.filter((a) => a.status === "open").length;
+    // Two badge counts, split honestly by kind (alert model v2): unknown
+    // devices badge the Devices entry, detector suspicions badge Security.
+    // Before model v2 one counter served both, which mislabeled security
+    // findings as "unknown device(s)" — the split keeps each badge's title
+    // telling the truth.
+    const openUnknown = store.state.alerts.filter((a) => a.status === "open" && a.kind === "unknown_device").length;
+    const openSuspicions = store.state.alerts.filter((a) => a.status === "open" && a.kind !== "unknown_device").length;
     const items = Object.values(VIEWS)
         .map((v) => {
             const badge =
-                v.id === "devices" && openAlerts > 0
-                    ? `<span class="nav-badge" title="${openAlerts} unknown device(s) need review">${openAlerts > 9 ? "9+" : String(openAlerts)}</span>`
-                    : "";
+                v.id === "devices" && openUnknown > 0
+                    ? `<span class="nav-badge" title="${openUnknown} unknown device(s) need review">${openUnknown > 9 ? "9+" : String(openUnknown)}</span>`
+                    : v.id === "security" && openSuspicions > 0
+                      ? `<span class="nav-badge" title="${openSuspicions} open suspicion alert(s)">${openSuspicions > 9 ? "9+" : String(openSuspicions)}</span>`
+                      : "";
             return `<a class="nav-item ${v.id === activeId ? "active" : ""}" href="#/${v.id}">${iconSvg(v.icon)}<span>${v.title}</span>${badge}</a>`;
         })
         .join("");

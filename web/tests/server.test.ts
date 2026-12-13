@@ -306,6 +306,72 @@ describe("HTTP surface", () => {
         expect(emptyInterface.status).toBe(400);
     });
 
+    test("security endpoints report honest state without an engine", async () => {
+        const headers = { Authorization: `Bearer ${token}` };
+
+        // Status: the loop runs (its local sections need no engine);
+        // engineConfigured=false means the engine section no-ops — stated
+        // plainly, never hidden behind a clean-looking report.
+        const status = await fetch(`${base}/api/v1/security/status`, { headers });
+        expect(status.status).toBe(200);
+        const body = await status.json() as {
+            data: {
+                loop: { running: boolean; lastRunAt: string | null; raisedTotal: number };
+                engineConfigured: boolean;
+                visibilityNote: string;
+            };
+        };
+        expect(body.data.loop.running).toBe(true);
+        expect(body.data.engineConfigured).toBe(false);
+        expect(body.data.visibilityNote).toContain("switched LAN");
+        expect(body.data.visibilityNote).toContain("not visible without SPAN");
+
+        // Anomaly feed: unconfigured is an honest empty feed — never probed,
+        // never simulated, and the §18 bound on what it could show travels.
+        const anomalies = await fetch(`${base}/api/v1/security/anomalies`, { headers });
+        expect(anomalies.status).toBe(200);
+        const anomBody = await anomalies.json() as {
+            data: { configured: boolean; anomalies: unknown[]; count: number; visibilityNote: string };
+        };
+        expect(anomBody.data.configured).toBe(false);
+        expect(anomBody.data.anomalies).toEqual([]);
+        expect(anomBody.data.count).toBe(0);
+        expect(anomBody.data.visibilityNote).toContain("switched LAN");
+
+        // Manual tick: the real loop over an empty store — honest zeros in
+        // every section, the engine section a no-op, audited as ok.
+        const scan = await fetch(`${base}/api/v1/security/scan`, { method: "POST", headers });
+        expect(scan.status).toBe(200);
+        const scanBody = await scan.json() as {
+            data: {
+                report: {
+                    ok: boolean;
+                    raised: number;
+                    engine: { ok: boolean; fetched: number; raised: number };
+                    dns: { ok: boolean; clients: number; findings: number };
+                    services: { ok: boolean; checked: number; findings: number };
+                };
+            };
+        };
+        expect(scanBody.data.report.ok).toBe(true);
+        expect(scanBody.data.report.raised).toBe(0);
+        expect(scanBody.data.report.engine.ok).toBe(true); // unconfigured → no-op
+        expect(scanBody.data.report.engine.fetched).toBe(0);
+        expect(scanBody.data.report.dns.ok).toBe(true);
+        expect(scanBody.data.report.dns.clients).toBe(0);
+        expect(scanBody.data.report.services.ok).toBe(true);
+        expect(scanBody.data.report.services.checked).toBe(0);
+
+        // The tick is audited with what each section actually did.
+        const audit = await (await fetch(`${base}/api/audit?limit=100`, { headers })).json() as { entries: Array<{ action: string; result: string; detail: string }> };
+        const scans = audit.entries.filter((entry) => entry.action === "security_scan");
+        expect(scans.length).toBeGreaterThanOrEqual(1);
+        expect(scans[0].result).toBe("ok");
+        expect(scans[0].detail).toContain("engine ok=true");
+        expect(scans[0].detail).toContain("dns clients=0");
+        expect(scans[0].detail).toContain("services checked=0");
+    });
+
     test("groups round-trip through SQLite and clean up after themselves", async () => {
         const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
@@ -520,6 +586,15 @@ describe("RBAC", () => {
         const captureStart = await fetch(`${rbacBase}/api/v1/traffic/capture/start`, { method: "POST", headers, body: "{}" });
         expect(captureStart.status).toBe(403);
 
+        // Security reads are viewer-level (loop status, anomaly feed); a
+        // manual tick is an operational act, like capture control.
+        const secStatus = await fetch(`${rbacBase}/api/v1/security/status`, { headers });
+        expect(secStatus.status).toBe(200);
+        const secAnomalies = await fetch(`${rbacBase}/api/v1/security/anomalies`, { headers });
+        expect(secAnomalies.status).toBe(200);
+        const secScan = await fetch(`${rbacBase}/api/v1/security/scan`, { method: "POST", headers, body: "{}" });
+        expect(secScan.status).toBe(403);
+
         // The same gate holds through the v1 surface — reads are viewer-level
         // (minRoleFor's GET rule fires first), writes stay operator-level.
         const policyReadV1 = await fetch(`${rbacBase}/api/v1/dns/policies`, { headers });
@@ -555,6 +630,15 @@ describe("RBAC", () => {
         const captureStart = await fetch(`${rbacBase}/api/v1/traffic/capture/start`, { method: "POST", headers, body: "{}" });
         expect(captureStart.status).toBe(503);
         expect(((await captureStart.json()) as { error: { code: string } }).error.code).toBe("engine_unreachable");
+
+        // A manual security tick is operator-level too: the gate passes and
+        // the real loop runs — the engine section no-ops (unconfigured),
+        // the local sections report honest zeros, so the tick is ok.
+        const secScan = await fetch(`${rbacBase}/api/v1/security/scan`, { method: "POST", headers, body: "{}" });
+        expect(secScan.status).toBe(200);
+        const secBody = await secScan.json() as { data: { report: { ok: boolean; raised: number } } };
+        expect(secBody.data.report.ok).toBe(true);
+        expect(secBody.data.report.raised).toBe(0);
     });
 
     test("admin passes the router role gate (invalid config still rejected as 400)", async () => {

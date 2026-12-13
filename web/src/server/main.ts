@@ -30,6 +30,7 @@ import * as alerts from "./routes/alert-routes";
 import * as router from "./routes/router-routes";
 import * as dns from "./routes/dns-routes";
 import * as traffic from "./routes/traffic-routes";
+import * as security from "./routes/security-routes";
 import * as control from "./routes/control-routes";
 import { v1Dispatch } from "./routes/v1";
 
@@ -183,6 +184,9 @@ function minRoleFor(method: string, segments: string[]): UserRole {
     // Capture start/stop are operational acts (like scanning/watch); the
     // traffic mirror reads stay viewer-level via the GET rule above.
     if (resource === "traffic" && method === "POST") return "operator";
+    // A manual security tick is an operational act (like capture control);
+    // the security reads (status, anomaly feed) stay viewer-level.
+    if (resource === "security" && method === "POST") return "operator";
     if (resource === "devices" && method === "PATCH") return "operator";
     if (resource === "alerts" && method === "POST") return "operator"; // dismissing is an operational act
     if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
@@ -304,6 +308,13 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "GET" && sub === "flows") return traffic.handleTrafficFlows(request, scoped);
             if (method === "POST" && sub === "capture" && segments[3] === "start") return traffic.handleCaptureStart(request, scoped);
             if (method === "POST" && sub === "capture" && segments[3] === "stop") return traffic.handleCaptureStop(scoped);
+            break;
+        }
+        case "security": {
+            const sub = segments[2];
+            if (method === "GET" && sub === "status") return security.handleSecurityStatus(scoped);
+            if (method === "GET" && sub === "anomalies") return security.handleSecurityAnomalies(scoped);
+            if (method === "POST" && sub === "scan" && !segments[3]) return security.handleSecurityScan(scoped);
             break;
         }
         case "control": {

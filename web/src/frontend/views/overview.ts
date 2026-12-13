@@ -42,7 +42,7 @@ const module: ViewModule = {
 
         <div class="card" style="margin-top:16px">
             <h3>Unknown devices</h3>
-            <p class="card-sub">Discovered without a category or trust assignment. Dismissal is sticky — re-discovery never re-opens one.</p>
+            <p class="card-sub">Discovered without a category or trust assignment. Dismissal is sticky — re-discovery never re-opens one. Detector suspicions (IP conflicts, DNS anomalies, suspicious services) live in the Security view.</p>
             ${alertsCard(state)}
         </div>
 
@@ -97,15 +97,16 @@ function statCard(label: string, value: string, sub: string): string {
 }
 
 /**
- * Open alerts (model v2, commit W). The IP column resolves the device row
- * live for device-keyed alerts (a DHCP move updates it); detector findings
- * without a device row render their target label. The message is the
- * evidence snapshot frozen at raise time — both shown deliberately, never
- * merged. Heuristic findings carry a confidence label; deterministic ones
- * (unknown_device) do not, and that absence is displayed honestly.
+ * Open unknown-device alerts (model v2, commit W). The card keeps to its
+ * label: only the unknown_device kind lives here — detector suspicions
+ * (ip_conflict, rogue_dhcp, dns_anomaly, suspicious_service) belong to the
+ * Security view, and mixing them under "Unknown devices" would mislabel
+ * findings the discovery detector never raised. The IP column resolves the
+ * device row live for device-keyed alerts (a DHCP move updates it); the
+ * message is the evidence snapshot frozen at raise time.
  */
 function alertsCard(state: Parameters<typeof module.render>[0]): string {
-    const open = state.alerts.filter((a) => a.status === "open");
+    const open = state.alerts.filter((a) => a.status === "open" && a.kind === "unknown_device");
     if (open.length === 0) {
         return `<p class="dim" style="margin:0">No open alerts — every discovered device carries a category or trust assignment.</p>`;
     }

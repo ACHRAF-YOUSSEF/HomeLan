@@ -873,6 +873,135 @@ export interface TrafficFlowsResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Engine anomaly wire shapes (Phase 5, commit X on the Rust side; commit Z
+// moved them here so the security API and dashboard share one definition).
+// ---------------------------------------------------------------------------
+
+/**
+ * One anomaly finding from the engine's capture session. Every finding is
+ * a heuristic suspicion carrying a confidence label — the engine never
+ * claims a confirmed attack — and the §18 visibility note travels with the
+ * response, since what the detectors can see is bounded by what the capture
+ * can see.
+ */
+export interface EngineAnomaly {
+  /** Stable dedup key (`ip_conflict:<ip>` / `rogue_dhcp:<ip>`). */
+  key: string;
+  kind: "ip_conflict" | "rogue_dhcp";
+  summary: string;
+  detail: string;
+  confidence: "low" | "medium" | "high";
+  /** RFC3339; `first_at` is when the finding was raised, not first binding. */
+  first_at: string;
+  last_at: string;
+  /** How many times the finding re-fired since `first_at`. */
+  count: number;
+  evidence: EngineAnomalyEvidence;
+}
+
+/**
+ * Evidence payloads, keyed by kind: ip_conflict carries {ip, mac_a, mac_b};
+ * rogue_dhcp carries {assigned_ip, server_mac_a, server_mac_b, client_mac}.
+ * Both carry observed_via ("engine_capture"). Fields are optional because
+ * the two kinds carry disjoint sets; readers pick the fields their kind has.
+ */
+export interface EngineAnomalyEvidence {
+  ip?: string;
+  mac_a?: string;
+  mac_b?: string;
+  assigned_ip?: string;
+  server_mac_a?: string;
+  server_mac_b?: string;
+  client_mac?: string;
+  observed_via?: string;
+}
+
+/** Response envelope of GET /v1/anomalies. */
+export interface EngineAnomaliesResponse {
+  anomalies: EngineAnomaly[];
+  count: number;
+  visibility_note: string;
+}
+
+// ---------------------------------------------------------------------------
+// Security center (Phase 5, commit Z): loop status + anomaly feed.
+// ---------------------------------------------------------------------------
+
+/** One detector family's result for a loop tick (mirrors security-loop.ts). */
+export interface SecurityEngineSection {
+  ok: boolean;
+  /** Anomaly findings the engine served this tick. */
+  fetched: number;
+  raised: number;
+  error: string | null;
+}
+
+export interface SecurityDnsSection {
+  ok: boolean;
+  /** Client IPs the heuristic window covered. */
+  clients: number;
+  findings: number;
+  raised: number;
+  error: string | null;
+}
+
+export interface SecurityServicesSection {
+  ok: boolean;
+  /** Devices with a recorded open-port list that were checked. */
+  checked: number;
+  findings: number;
+  raised: number;
+  error: string | null;
+}
+
+/** One security tick's full report; a failing section never blocks others. */
+export interface SecurityLoopReport {
+  ok: boolean;
+  /** Alerts raised across all sections this tick. */
+  raised: number;
+  engine: SecurityEngineSection;
+  dns: SecurityDnsSection;
+  services: SecurityServicesSection;
+}
+
+export interface SecurityLoopStatus {
+  running: boolean;
+  lastRunAt: string | null;
+  /** First error of the newest tick, across sections; null when all ok. */
+  lastError: string | null;
+  raisedTotal: number;
+  lastReport: SecurityLoopReport | null;
+}
+
+/** GET /api/v1/security/status payload. */
+export interface SecurityStatusResponse {
+  loop: SecurityLoopStatus;
+  /** False = the engine section never runs; nothing about engine findings
+   *  is simulated in that state. */
+  engineConfigured: boolean;
+  /** §18 visibility limits for what the engine section can see — the same
+   *  architectural fact the traffic view states, always in view. */
+  visibilityNote: string;
+}
+
+/**
+ * GET /api/v1/security/anomalies payload: the engine's live anomaly ring,
+ * forwarded verbatim. Unconfigured is an honest empty feed (never probed);
+ * unreachable surfaces as an error, never as empty-and-silent.
+ */
+export interface SecurityAnomaliesResponse {
+  configured: boolean;
+  anomalies: EngineAnomaly[];
+  count: number;
+  visibilityNote: string;
+}
+
+/** POST /api/v1/security/scan payload: one immediate tick's report. */
+export interface SecurityScanResponse {
+  report: SecurityLoopReport;
+}
+
+// ---------------------------------------------------------------------------
 // Audit + auth + SSE
 // ---------------------------------------------------------------------------
 

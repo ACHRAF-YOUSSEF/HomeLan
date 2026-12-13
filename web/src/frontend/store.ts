@@ -1,5 +1,5 @@
 import type {
-    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, ServiceSeed, TrafficStatus, WatchStatus,
+    AlertRecord, AuditEntry, DeviceGroup, DeviceRecord, DnsStatus, DnsSyncStateRecord, HistoryScan, NetworkInfo, PolicyRecord, RouterStatus, ScanMergeReport, ScheduledAction, SecurityStatusResponse, ServiceSeed, TrafficStatus, WatchStatus,
 } from "../shared/types";
 import { toast } from "./ui";
 
@@ -30,6 +30,8 @@ export interface AppState {
     dnsPolicies: DnsPolicyListState | null;
     /** Traffic capture/mirror status (Phase 4, commit V). */
     traffic: TrafficStatus | null;
+    /** Security loop status (Phase 5, commit Z); null until the first fetch. */
+    security: SecurityStatusResponse | null;
     liveConnected: boolean;
     /** Most recent scan-merge report (live feed for the Monitoring view). */
     lastScanReport: ScanMergeReport | null;
@@ -48,6 +50,7 @@ class Store {
         dns: null,
         dnsPolicies: null,
         traffic: null,
+        security: null,
         liveConnected: false,
         lastScanReport: null,
     };
@@ -144,7 +147,7 @@ class Store {
         if (!this.state.token) return;
         this.connectWs();
 
-        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic] = await Promise.allSettled([
+        const [devices, info, watch, router, audit, schedules, history, services, alerts, dns, dnsPolicies, traffic, security] = await Promise.allSettled([
             this.request<{ devices: DeviceRecord[]; groups: DeviceGroup[] }>("/api/v1/devices"),
             this.request<NetworkInfo>("/api/v1/info"),
             this.request<WatchStatus>("/api/v1/watch"),
@@ -157,6 +160,7 @@ class Store {
             this.request<DnsStatus>("/api/v1/dns"),
             this.request<DnsPolicyListState>("/api/v1/dns/policies"),
             this.request<TrafficStatus>("/api/v1/traffic/status"),
+            this.request<SecurityStatusResponse>("/api/v1/security/status"),
         ]);
 
         const assign = <T>(result: PromiseSettledResult<T>, apply: (value: T) => void): void => {
@@ -176,6 +180,7 @@ class Store {
         assign(dns, (v) => { this.state.dns = v; });
         assign(dnsPolicies, (v) => { this.state.dnsPolicies = v; });
         assign(traffic, (v) => { this.state.traffic = v; });
+        assign(security, (v) => { this.state.security = v; });
 
         this.bootstrapped = true;
         this.notify();
@@ -338,6 +343,14 @@ class Store {
         try {
             this.state.traffic = await this.request<TrafficStatus>("/api/v1/traffic/status");
             this.notify({ type: "traffic_status" });
+        } catch { /* keep last known status */ }
+    }
+
+    /** Pull security loop status (manual scans and ticks change it out-of-band). */
+    async refreshSecurity(): Promise<void> {
+        try {
+            this.state.security = await this.request<SecurityStatusResponse>("/api/v1/security/status");
+            this.notify({ type: "security_status" });
         } catch { /* keep last known status */ }
     }
 

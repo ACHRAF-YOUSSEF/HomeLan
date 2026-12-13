@@ -29,7 +29,7 @@ import { badRequest, jsonResponse, parseBody } from "./http";
  * contract may say it without the engine. Keep in sync with
  * crates/homelan-engine/src/capture.rs VISIBILITY_NOTE and audit §18.
  */
-const DEFAULT_VISIBILITY_NOTE =
+export const DEFAULT_VISIBILITY_NOTE =
     "engine capture on a switched LAN observes broadcast/multicast traffic and this host's own unicast traffic only — unicast between other devices is not visible without SPAN/TAP";
 
 const FLOW_LIMIT_DEFAULT = 500;
