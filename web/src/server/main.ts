@@ -313,6 +313,7 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             const id = segments[2];
             if (method === "GET" && !id) return alerts.handleAlertList(scoped);
             if (id && method === "POST" && segments[3] === "dismiss") return alerts.handleAlertDismiss(id, scoped);
+            if (id && method === "POST" && segments[3] === "ack") return alerts.handleAlertAck(id, scoped);
             break;
         }
         case "audit":

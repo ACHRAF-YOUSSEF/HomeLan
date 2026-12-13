@@ -97,9 +97,12 @@ function statCard(label: string, value: string, sub: string): string {
 }
 
 /**
- * Open unknown-device alerts (commit M). The IP column resolves the device
- * row live, so a DHCP move updates it; the message is the evidence snapshot
- * frozen at raise time — both shown deliberately, never merged.
+ * Open alerts (model v2, commit W). The IP column resolves the device row
+ * live for device-keyed alerts (a DHCP move updates it); detector findings
+ * without a device row render their target label. The message is the
+ * evidence snapshot frozen at raise time — both shown deliberately, never
+ * merged. Heuristic findings carry a confidence label; deterministic ones
+ * (unknown_device) do not, and that absence is displayed honestly.
  */
 function alertsCard(state: Parameters<typeof module.render>[0]): string {
     const open = state.alerts.filter((a) => a.status === "open");
@@ -107,12 +110,12 @@ function alertsCard(state: Parameters<typeof module.render>[0]): string {
         return `<p class="dim" style="margin:0">No open alerts — every discovered device carries a category or trust assignment.</p>`;
     }
     return `<table class="data">
-        <thead><tr><th>IP</th><th>Detail</th><th>Raised</th><th></th></tr></thead>
+        <thead><tr><th>Subject</th><th>Detail</th><th>Raised</th><th></th></tr></thead>
         <tbody>
             ${open.map((a) => `
                 <tr>
-                    <td class="mono">${esc(a.deviceIp)}</td>
-                    <td class="dim">${esc(a.message)}</td>
+                    <td class="mono">${esc(a.deviceIp ?? a.targetLabel)}</td>
+                    <td class="dim">${a.confidence ? `<span class="badge" title="heuristic confidence">${esc(a.confidence)}</span> ` : ""}${esc(a.message)}</td>
                     <td class="dim">${timeAgo(a.createdAt)}</td>
                     <td><button class="btn btn-sm btn-ghost" data-act="alert-dismiss" data-id="${a.id}">Dismiss</button></td>
                 </tr>`).join("")}

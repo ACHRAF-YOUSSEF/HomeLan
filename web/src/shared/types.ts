@@ -164,32 +164,54 @@ export interface ScanMergeReport {
 }
 
 // ---------------------------------------------------------------------------
-// Alerts (commit M, lightweight): surfaced once per unknown device. The
-// full evidence/confidence/ack model is Phase 5 work (audit §19); this is
-// the honest minimum — one open alert per unclassified, untrusted device,
-// dismissed directly or by classifying/trusting it. Dismissal is sticky.
+// Alerts (model v2, commit W): unknown-device alerts (commit M) plus the
+// security-center detector vocabulary (Phase 5). Alerts are keyed by device
+// UUID where a device exists — never by IP, which is an observation; the
+// device_id is nullable because a detector finding (a DNS anomaly, a
+// suspicious service) can legitimately be about a client with no device row.
+// target_label is the always-present human-readable subject.
+//
+// Honesty invariants carried structurally (audit §14.8):
+//   * confidence is set by heuristic detectors and NULL for deterministic
+//     kinds — a heuristic finding cannot be stored without a label;
+//   * evidence_json carries the structured proof the detector saw, so an
+//     alert is never just an assertion.
 // ---------------------------------------------------------------------------
 
-/** Alert vocabulary; Phase 5 widens this alongside the security detectors. */
-export type AlertKind = "unknown_device";
+/** Alert vocabulary; widened in commit W alongside the security detectors. */
+export type AlertKind =
+  | "unknown_device"
+  | "ip_conflict"
+  | "arp_anomaly"
+  | "rogue_dhcp"
+  | "dns_anomaly"
+  | "suspicious_service";
 
-export type AlertStatus = "open" | "dismissed";
+export type AlertStatus = "open" | "acknowledged" | "dismissed";
+
+/** Confidence labels heuristic findings carry; NULL = deterministic fact. */
+export type AlertConfidence = "low" | "medium" | "high";
 
 export interface AlertRecord {
   id: number;
   kind: AlertKind;
-  /** The permanent device UUID the alert is about (never an IP — see below). */
-  deviceId: string;
-  /**
-   * The device's current IPv4 address, resolved by joining devices at read
-   * time. Alerts are keyed by UUID, so a DHCP move never leaves an alert
-   * pointing at a stale address.
-   */
-  deviceIp: string;
+  /** The permanent device UUID, or null for device-less findings. */
+  deviceId: string | null;
+  /** The device's current IP (join-resolved, never stale); null without a device row. */
+  deviceIp: string | null;
+  /** Human-readable subject — always present, even without a device row. */
+  targetLabel: string;
   /** Human-readable evidence snapshot taken when the alert was raised. */
   message: string;
+  /** Heuristic confidence; null for deterministic kinds (e.g. unknown_device). */
+  confidence: AlertConfidence | null;
+  /** Which detector raised this (discovery for the legacy unknown-device path). */
+  detector: string;
+  /** Structured proof the detector saw, parsed from evidence_json. */
+  evidence: Record<string, unknown> | null;
   status: AlertStatus;
   createdAt: string;
+  acknowledgedAt: string | null;
   dismissedAt: string | null;
 }
 

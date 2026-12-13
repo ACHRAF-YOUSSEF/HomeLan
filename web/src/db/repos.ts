@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 export type { DeviceEventKind, IdentityKind, ObservationSource };
 
 import type {
+  AlertConfidence,
+  AlertKind,
   AlertRecord,
   AuditEntry,
   ConnectionStatus,
@@ -450,27 +452,38 @@ export class ServiceSeedRepo {
 }
 
 // ---------------------------------------------------------------------------
-// Alerts (commit M, lightweight): one row per (kind, device), keyed by the
-// device UUID so an alert survives a DHCP move. Raise-once semantics:
-// INSERT OR IGNORE means re-discovery never duplicates — or re-opens — an
-// alert an operator already dismissed. Phase 5 grows the full
-// evidence/confidence/ack model; this stays deliberately small.
+// Alerts (model v2, commit W): device-keyed where a device exists, with the
+// evidence/confidence/ack model the security-center detectors need.
+//
+// Dedup semantics (migration 009):
+//   * a partial unique index keeps at most one LIVE (open|acknowledged)
+//     alert per dedup_key, so detector ticks never spam;
+//   * dismissed rows sit outside the index — a security detector may re-arm
+//     after dismissal when its condition genuinely recurs;
+//   * unknown_device keeps its commit-M stickiness contract (re-discovery
+//     never re-opens a dismissed alert), enforced here in code by also
+//     checking dismissed rows for that kind.
 // ---------------------------------------------------------------------------
 
 interface AlertRow {
   id: number;
   kind: string;
-  device_id: string;
-  device_ip: string;
+  device_id: string | null;
+  device_ip: string | null;
+  target_label: string;
   message: string;
+  confidence: string | null;
+  detector: string;
+  evidence_json: string | null;
   status: string;
   created_at: string;
+  acknowledged_at: string | null;
   dismissed_at: string | null;
 }
 
-const ALERT_SELECT = `SELECT a.id, a.kind, a.device_id, d.ip AS device_ip, a.message, a.status,
-       a.created_at, a.dismissed_at
-FROM alerts a JOIN devices d ON d.id = a.device_id`;
+const ALERT_SELECT = `SELECT a.id, a.kind, a.device_id, d.ip AS device_ip, a.target_label, a.message,
+       a.confidence, a.detector, a.evidence_json, a.status, a.created_at, a.acknowledged_at, a.dismissed_at
+FROM alerts a LEFT JOIN devices d ON d.id = a.device_id`;
 
 function rowToAlert(row: AlertRow): AlertRecord {
   return {
@@ -478,29 +491,85 @@ function rowToAlert(row: AlertRow): AlertRecord {
     kind: row.kind as AlertRecord["kind"],
     deviceId: row.device_id,
     deviceIp: row.device_ip,
+    targetLabel: row.target_label,
     message: row.message,
+    confidence: row.confidence as AlertRecord["confidence"],
+    detector: row.detector,
+    evidence: row.evidence_json === null ? null : (JSON.parse(row.evidence_json) as Record<string, unknown>),
     status: row.status as AlertRecord["status"],
     createdAt: row.created_at,
+    acknowledgedAt: row.acknowledged_at,
     dismissedAt: row.dismissed_at,
   };
+}
+
+/** Input for raising a detector alert (commit W). */
+export interface AlertRaiseInput {
+  kind: AlertKind;
+  /** Device UUID when the finding is about a known device; null otherwise. */
+  deviceId?: string | null;
+  /** Human-readable subject — always set, even without a device row. */
+  targetLabel: string;
+  message: string;
+  /** Heuristic confidence; deterministic findings (unknown_device) keep null. */
+  confidence?: AlertConfidence | null;
+  detector: string;
+  /** Structured proof the detector saw; stored verbatim as JSON. */
+  evidence?: Record<string, unknown> | null;
+  /** Collapses repeats — at most one live alert per key. */
+  dedupKey: string;
+  at: string;
 }
 
 export class AlertRepo {
   constructor(private readonly db: Database) {}
 
   /**
-   * Raises the unknown-device alert for `deviceId` if none exists yet.
-   * Returns the new record, or null when an alert for that device already
-   * exists — open (nothing to do) or dismissed (sticky by design). The
-   * message is an evidence snapshot taken at raise time; the IP shown to
-   * users is resolved live via the join, so moves never stale it.
+   * Raises a detector alert. Returns the new record, or null when a live
+   * alert with the same dedup key exists (open or acknowledged) — or, for
+   * the sticky unknown_device kind, when ANY row with that key exists.
+   */
+  raise(input: AlertRaiseInput): AlertRecord | null {
+    const sticky = input.kind === "unknown_device";
+    const existing = sticky
+      ? this.db.query("SELECT id FROM alerts WHERE dedup_key = ? LIMIT 1").get(input.dedupKey)
+      : this.db.query("SELECT id FROM alerts WHERE dedup_key = ? AND status != 'dismissed' LIMIT 1").get(input.dedupKey);
+    if (existing) return null;
+
+    const result = this.db
+      .query(`INSERT INTO alerts (kind, device_id, target_label, message, confidence, detector, evidence_json, dedup_key, status, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`)
+      .run(
+        input.kind,
+        input.deviceId ?? null,
+        input.targetLabel,
+        input.message,
+        input.confidence ?? null,
+        input.detector,
+        input.evidence === undefined || input.evidence === null ? null : JSON.stringify(input.evidence),
+        input.dedupKey,
+        input.at,
+      );
+    return this.get(Number(result.lastInsertRowid)) ?? null;
+  }
+
+  /**
+   * Raises the unknown-device alert for `deviceId` (commit M path, kept as
+   * the deterministic wrapper): sticky — an alert for that device in ANY
+   * status suppresses re-raising. The message is an evidence snapshot taken
+   * at raise time; the IP shown to users is resolved live via the join, so
+   * moves never stale it.
    */
   raiseUnknownDevice(deviceId: string, message: string, at: string): AlertRecord | null {
-    const result = this.db
-      .query("INSERT OR IGNORE INTO alerts (kind, device_id, message, status, created_at) VALUES ('unknown_device', ?, ?, 'open', ?)")
-      .run(deviceId, message, at);
-    if (result.changes === 0) return null;
-    return this.getByDeviceId(deviceId) ?? null;
+    return this.raise({
+      kind: "unknown_device",
+      deviceId,
+      targetLabel: deviceId, // refined to the device IP by the join at read time
+      message,
+      detector: "discovery",
+      dedupKey: `unknown_device:${deviceId}`,
+      at,
+    });
   }
 
   /** The alert for a device, or undefined when it has none. */
@@ -509,23 +578,37 @@ export class AlertRepo {
     return row ? rowToAlert(row) : undefined;
   }
 
-  /** The alert by id, or undefined — used by the dismiss route's 404 check. */
+  /** The alert by id, or undefined — used by the ack/dismiss routes' 404 checks. */
   get(id: number): AlertRecord | undefined {
     const row = this.db.query(`${ALERT_SELECT} WHERE a.id = ?`).get(id) as AlertRow | null;
     return row ? rowToAlert(row) : undefined;
   }
 
-  /** All alerts, open first (then newest), for the badge and the list view. */
+  /** All alerts, live (open, then acknowledged) first, newest within each. */
   list(): AlertRecord[] {
     const rows = this.db
-      .query(`${ALERT_SELECT} ORDER BY (a.status = 'open') DESC, a.created_at DESC, a.id DESC`)
+      .query(`${ALERT_SELECT} ORDER BY CASE a.status WHEN 'open' THEN 0 WHEN 'acknowledged' THEN 1 ELSE 2 END,
+              a.created_at DESC, a.id DESC`)
       .all() as AlertRow[];
     return rows.map(rowToAlert);
   }
 
+  /** Open alerts only — the badge counts these; acknowledged stays visible
+   *  in the list but out of the badge. */
   countOpen(): number {
     const row = this.db.query("SELECT count(*) AS n FROM alerts WHERE status = 'open'").get() as { n: number };
     return row.n;
+  }
+
+  /**
+   * Acknowledges one open alert: "seen, still under investigation". Only
+   * open alerts acknowledge; re-acknowledging is a no-op (false).
+   */
+  acknowledgeById(id: number, at: string): boolean {
+    const result = this.db
+      .query("UPDATE alerts SET status = 'acknowledged', acknowledged_at = ? WHERE id = ? AND status = 'open'")
+      .run(at, id);
+    return result.changes > 0;
   }
 
   /**
@@ -540,12 +623,13 @@ export class AlertRepo {
     return result.changes;
   }
 
-  /** Dismisses one alert by id; false when it does not exist. Idempotent:
-   *  dismissing an already-dismissed alert is a no-op (still returns true
-   *  only when this call actually changed the row). */
+  /**
+   * Dismisses one alert by id (open or acknowledged); false when it does
+   * not exist or is already dismissed. Dismissal is terminal for that row.
+   */
   dismissById(id: number, at: string): boolean {
     const result = this.db
-      .query("UPDATE alerts SET status = 'dismissed', dismissed_at = ? WHERE id = ? AND status = 'open'")
+      .query("UPDATE alerts SET status = 'dismissed', dismissed_at = ? WHERE id = ? AND status != 'dismissed'")
       .run(at, id);
     return result.changes > 0;
   }

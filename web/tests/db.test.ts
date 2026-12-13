@@ -52,14 +52,14 @@ afterAll(() => {
 // ---------------------------------------------------------------------------
 
 describe("migrations", () => {
-    test("a fresh database gets the full schema (Phases 1–4), recorded in the ledger", () => {
+    test("a fresh database gets the full schema (Phases 1–5), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(8);
+        expect(applied).toBe(9);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(8);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(ledger).toHaveLength(9);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
@@ -130,7 +130,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(5); // 004 + 005 + 006 + 007 + 008 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(6); // 004 + 005 + 006 + 007 + 008 + 009 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -282,6 +282,114 @@ describe("AlertRepo (commit M)", () => {
 
         const listed = alerts.list();
         expect(listed.map((a) => a.status)).toEqual(["open", "dismissed"]);
+    });
+
+    // -- model v2 (commit W) -------------------------------------------------
+
+    test("009 backfills legacy alerts without inventing confidence", () => {
+        // Bring the schema to 008 only, seed one open and one dismissed
+        // legacy alert, then let 009's rebuild run: the new columns are
+        // backfilled honestly — confidence NULL (deterministic kind),
+        // detector 'discovery', target_label resolved to the device IP,
+        // statuses and timestamps preserved.
+        const dir = tempDir("pw-mig-009-");
+        const all = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
+        for (const file of all.slice(0, 8)) copyFileSync(join(MIGRATIONS_DIR, file), join(dir, file));
+        const db = openDatabase(":memory:");
+        expect(runMigrations(db, dir)).toBe(8);
+        db.query(
+            "INSERT INTO devices (id, ip, hostname, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-legacy', '10.0.0.77', NULL, 'unknown', 0, 0, 'never_seen', 'unknown')",
+        ).run();
+        db.query(
+            "INSERT INTO devices (id, ip, hostname, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-legacy-2', '10.0.0.78', NULL, 'unknown', 0, 0, 'never_seen', 'unknown')",
+        ).run();
+        db.query("INSERT INTO alerts (kind, device_id, message, status, created_at) VALUES ('unknown_device', 'dev-legacy', 'open one', 'open', '2026-01-01T00:00:00.000Z')").run();
+        db.query("INSERT INTO alerts (kind, device_id, message, status, created_at, dismissed_at) VALUES ('unknown_device', 'dev-legacy-2', 'dismissed one', 'dismissed', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')").run();
+
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(1); // 009 remains
+
+        const rows = db.query("SELECT * FROM alerts ORDER BY id").all() as Array<Record<string, unknown>>;
+        expect(rows).toHaveLength(2);
+        expect(rows[0].target_label).toBe("10.0.0.77");
+        expect(rows[0].confidence).toBeNull(); // never fabricated for the deterministic kind
+        expect(rows[0].detector).toBe("discovery");
+        expect(rows[0].dedup_key).toBeNull();
+        expect(rows[0].status).toBe("open");
+        expect(rows[1].target_label).toBe("10.0.0.78");
+        expect(rows[1].status).toBe("dismissed");
+        expect(rows[1].dismissed_at).toBe("2026-01-02T00:00:00.000Z");
+    });
+
+    test("raise() dedupes live alerts by key; security kinds re-arm after dismissal", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const input = {
+            kind: "ip_conflict" as const,
+            targetLabel: "10.0.0.5 ↔ B8:27:EB:00:11:22:33",
+            message: "Two MACs observed for one IP",
+            confidence: "medium" as const,
+            detector: "identity",
+            evidence: { ip: "10.0.0.5", macs: ["B8:27:EB:00:11:22:33", "00:11:22:33:44:55:66"] },
+            dedupKey: "ip_conflict:10.0.0.5",
+            at: "2026-01-01T00:00:00.000Z",
+        };
+
+        const raised = alerts.raise(input);
+        expect(raised).not.toBeNull();
+        expect(raised?.confidence).toBe("medium");
+        expect(raised?.evidence).toEqual(input.evidence); // structured proof round-trips
+        expect(raised?.deviceIp).toBeNull(); // no device row — the label carries the subject
+        expect(raised?.targetLabel).toBe(input.targetLabel);
+
+        // A repeat observation while live collapses into the same alert.
+        expect(alerts.raise({ ...input, at: "2026-01-01T00:01:00.000Z" })).toBeNull();
+        expect((db.query("SELECT count(*) AS n FROM alerts").get() as { n: number }).n).toBe(1);
+
+        // Acknowledged is still live — still deduped.
+        expect(alerts.acknowledgeById(raised!.id, "2026-01-02T00:00:00.000Z")).toBe(true);
+        expect(alerts.raise({ ...input, at: "2026-01-03T00:00:00.000Z" })).toBeNull();
+
+        // Dismissal frees the key: a genuinely recurring condition may raise
+        // afresh (the unknown_device stickiness is the code-level exception).
+        expect(alerts.dismissById(raised!.id, "2026-01-04T00:00:00.000Z")).toBe(true);
+        const rearmed = alerts.raise({ ...input, at: "2026-01-05T00:00:00.000Z" });
+        expect(rearmed).not.toBeNull();
+        expect(rearmed?.id).not.toBe(raised?.id);
+        expect((db.query("SELECT count(*) AS n FROM alerts").get() as { n: number }).n).toBe(2);
+    });
+
+    test("acknowledge: open→acknowledged only, out of the badge, dismissable afterwards", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        alerts.raiseUnknownDevice(seedDevice(db, "10.0.0.5"), "m", "2026-01-01T00:00:00.000Z");
+
+        expect(alerts.acknowledgeById(1, "2026-01-02T00:00:00.000Z")).toBe(true);
+        expect(alerts.get(1)?.status).toBe("acknowledged");
+        expect(alerts.get(1)?.acknowledgedAt).toBe("2026-01-02T00:00:00.000Z");
+        expect(alerts.countOpen()).toBe(0); // acknowledged stays visible, out of the badge
+
+        // Re-acknowledge is a no-op: the first ack timestamp stands.
+        expect(alerts.acknowledgeById(1, "2026-01-03T00:00:00.000Z")).toBe(false);
+        expect(alerts.get(1)?.acknowledgedAt).toBe("2026-01-02T00:00:00.000Z");
+
+        // Acknowledged is still dismissable — dismissal is terminal.
+        expect(alerts.dismissById(1, "2026-01-04T00:00:00.000Z")).toBe(true);
+        expect(alerts.get(1)?.status).toBe("dismissed");
+    });
+
+    test("list ordering: open, then acknowledged, then dismissed", () => {
+        const db = freshDb();
+        const alerts = new AlertRepo(db);
+        const idA = seedDevice(db, "10.0.0.5");
+        const idB = seedDevice(db, "10.0.0.6");
+        const idC = seedDevice(db, "10.0.0.7");
+        alerts.raiseUnknownDevice(idA, "a", "2026-01-01T00:00:00.000Z");
+        alerts.raiseUnknownDevice(idB, "b", "2026-01-01T00:00:00.000Z");
+        alerts.raiseUnknownDevice(idC, "c", "2026-01-01T00:00:00.000Z");
+        alerts.acknowledgeById(2, "2026-01-02T00:00:00.000Z");
+        alerts.dismissById(3, "2026-01-03T00:00:00.000Z");
+
+        expect(alerts.list().map((a) => a.status)).toEqual(["open", "acknowledged", "dismissed"]);
     });
 
     test("kind is a closed vocabulary today; unknown kinds are schema errors", () => {
@@ -470,7 +578,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(6); // 003 + 004 + 005 + 006 + 007 + 008 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(7); // 003 + 004 + 005 + 006 + 007 + 008 + 009 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([

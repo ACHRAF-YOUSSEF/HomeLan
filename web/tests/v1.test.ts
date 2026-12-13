@@ -209,9 +209,9 @@ describe("alerts (commit M)", () => {
                  VALUES (?, ?, NULL, 'unknown', 0, 0, 'never_seen', 'unknown')`,
             ).run(`dev-alert-${tag}`, ip);
             const result = db.query(
-                `INSERT INTO alerts (kind, device_id, message, status, created_at)
-                 VALUES ('unknown_device', ?, ?, 'open', '2026-01-01T00:00:00.000Z')`,
-            ).run(`dev-alert-${tag}`, `Discovered ${ip} — no category or trust assignment yet`);
+                `INSERT INTO alerts (kind, device_id, target_label, message, detector, status, created_at)
+                 VALUES ('unknown_device', ?, ?, ?, 'discovery', 'open', '2026-01-01T00:00:00.000Z')`,
+            ).run(`dev-alert-${tag}`, ip, `Discovered ${ip} — no category or trust assignment yet`);
             return { id: Number(result.lastInsertRowid), ip };
         } finally {
             db.close();
@@ -268,6 +268,25 @@ describe("alerts (commit M)", () => {
         const malformed = await fetch(`${base}/api/v1/alerts/abc/dismiss`, { method: "POST", headers: json(tokens.operator) });
         expect(malformed.status).toBe(400);
         expect(((await malformed.json()) as { error: { code: string } }).error.code).toBe("bad_request");
+    });
+
+    test("ack flips an open alert to acknowledged; viewer is 403 (commit W)", async () => {
+        const seeded = seedOpenAlert();
+
+        const viewer = await fetch(`${base}/api/v1/alerts/${seeded.id}/ack`, { method: "POST", headers: json(tokens.viewer) });
+        expect(viewer.status).toBe(403); // acknowledging is an operational act, like dismissing
+
+        const ack = await fetch(`${base}/api/v1/alerts/${seeded.id}/ack`, { method: "POST", headers: json(tokens.operator) });
+        expect(ack.status).toBe(200);
+        const body = await ack.json() as { data: { status: string; acknowledgedAt: string | null } };
+        expect(body.data.status).toBe("acknowledged");
+        expect(body.data.acknowledgedAt).not.toBeNull();
+
+        // Re-acknowledge: same record back, unchanged — no race to win.
+        const again = await fetch(`${base}/api/v1/alerts/${seeded.id}/ack`, { method: "POST", headers: json(tokens.operator) });
+        expect(again.status).toBe(200);
+        const second = await again.json() as { data: { status: string; acknowledgedAt: string | null } };
+        expect(second.data.acknowledgedAt).toBe(body.data.acknowledgedAt);
     });
 
     test("the legacy /api/alerts surface answers unwrapped", async () => {
