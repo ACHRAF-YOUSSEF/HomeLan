@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AlertRepo, AnnouncementRepo, AuditRepo, CaptureSourceRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, TrafficFlowRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AnnouncementRepo, AttendanceRepo, AuditRepo, CaptureSourceRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, TrafficFlowRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -19,6 +19,7 @@ import { FlowIngest } from "../services/flow-ingest";
 import { SecurityLoop } from "../services/security-loop";
 import { ControlService } from "../services/control-service";
 import { RouterWriteService } from "../services/router-write-service";
+import { ZKTecoService } from "../services/zkteco-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
 import type { AppContext } from "./routes/context";
@@ -35,6 +36,7 @@ import * as security from "./routes/security-routes";
 import * as control from "./routes/control-routes";
 import * as announcements from "./routes/announcement-routes";
 import * as office from "./routes/office-routes";
+import * as zkteco from "./routes/zkteco-routes";
 import { v1Dispatch } from "./routes/v1";
 
 /**
@@ -172,8 +174,14 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
         getGatewayIp: () => lastGatewayIp,
     });
 
+    // ZKTeco attendance surface (Phase 7 foundation, commit AE): the
+    // registration schema and API are real; no protocol is implemented
+    // until a terminal model is identified (audit §19), so every probe
+    // fails with the honest reason instead of a simulated success.
+    const zktecoService = new ZKTecoService({ devices: new AttendanceRepo(db), audit, hub });
+
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, routerWrites, schedules, announcements: announcementRepo },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, routerWrites, schedules, announcements: announcementRepo, zkteco: zktecoService },
         bootstrapped,
     };
 }
@@ -197,6 +205,14 @@ async function refreshGateway(ctx: AppContext): Promise<void> {
  */
 function minRoleFor(method: string, segments: string[]): UserRole {
     const resource = segments[1];
+    // Attendance (Phase 7) is special-cased before the generic GET rule:
+    // punch records are personal data (audit §14.6), so reading them needs
+    // operator even though generic reads are viewer-level. Registration and
+    // probes are operational acts; status/device reads stay viewer-level.
+    if (resource === "zkteco") {
+        if (method === "GET") return segments[4] === "events" ? "operator" : "viewer";
+        return "operator";
+    }
     if (method === "GET") return "viewer";
     if (resource === "logout") return "viewer"; // anyone may end their own session
     if (resource === "discover" || resource === "ports") return "operator";
@@ -389,6 +405,19 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             const sub = segments[2];
             if (method === "GET" && sub === "resources" && !segments[3]) return office.handleOfficeResources(scoped);
             if (method === "POST" && sub === "probe" && !segments[3]) return office.handleOfficeProbe(request, scoped);
+            break;
+        }
+        case "zkteco": {
+            const sub = segments[2];
+            if (method === "GET" && !sub) return zkteco.handleZKTecoStatus(scoped);
+            if (sub === "devices") {
+                const id = segments[3];
+                if (!id && method === "GET") return zkteco.handleZKTecoDeviceList(scoped);
+                if (!id && method === "POST") return zkteco.handleZKTecoDeviceCreate(request, scoped);
+                if (id && method === "DELETE" && !segments[4]) return zkteco.handleZKTecoDeviceRemove(id, scoped);
+                if (id && method === "GET" && segments[4] === "events") return zkteco.handleZKTecoDeviceEvents(id, request, scoped);
+                if (id && method === "POST" && segments[4] === "test") return zkteco.handleZKTecoDeviceTest(id, scoped);
+            }
             break;
         }
     }

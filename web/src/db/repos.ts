@@ -7,6 +7,9 @@ import type {
   AlertRecord,
   AnnouncementAudience,
   AnnouncementRecord,
+  AttendanceDeviceRecord,
+  AttendanceDeviceStatus,
+  AttendanceEventRecord,
   AuditEntry,
   ConnectionStatus,
   DeviceCategory,
@@ -1867,5 +1870,151 @@ export class AnnouncementRepo {
   /** Removes an announcement by id; false when no row matched. */
   deleteById(id: string): boolean {
     return this.db.query("DELETE FROM announcements WHERE id = ?").run(id).changes > 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attendance (Phase 7): registered terminals + synced punch pointers.
+// Strictly separate from network telemetry (audit §12); no biometrics, no
+// raw payloads — record_ref is a pointer (audit §14.6).
+// ---------------------------------------------------------------------------
+
+interface AttendanceDeviceRow {
+  id: string;
+  model: string;
+  host: string;
+  port: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToAttendanceDevice(row: AttendanceDeviceRow): AttendanceDeviceRecord {
+  return {
+    id: row.id,
+    model: row.model,
+    host: row.host,
+    port: row.port,
+    status: row.status as AttendanceDeviceStatus,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+interface AttendanceEventRow {
+  id: string;
+  device_id: string;
+  record_ref: string;
+  at: string;
+}
+
+function rowToAttendanceEvent(row: AttendanceEventRow): AttendanceEventRecord {
+  let recordRef: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(row.record_ref);
+    recordRef = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : { raw: row.record_ref };
+  } catch {
+    // Corrupt pointer: surface it honestly rather than dropping the event.
+    recordRef = { raw: row.record_ref, corrupt: true };
+  }
+  return { id: row.id, deviceId: row.device_id, recordRef, at: row.at };
+}
+
+export class AttendanceRepo {
+  constructor(private readonly db: Database) {}
+
+  // -- devices --------------------------------------------------------------
+
+  /** Registered terminals, oldest first (registration order is the sane list order). */
+  listDevices(): AttendanceDeviceRecord[] {
+    const rows = this.db
+      .query("SELECT id, model, host, port, status, created_at, updated_at FROM attendance_devices ORDER BY created_at ASC, rowid ASC")
+      .all() as AttendanceDeviceRow[];
+    return rows.map(rowToAttendanceDevice);
+  }
+
+  /** One terminal by id, or null. */
+  getDevice(id: string): AttendanceDeviceRecord | null {
+    const row = this.db
+      .query("SELECT id, model, host, port, status, created_at, updated_at FROM attendance_devices WHERE id = ?")
+      .get(id) as AttendanceDeviceRow | null;
+    return row ? rowToAttendanceDevice(row) : null;
+  }
+
+  /** Registers a terminal; status starts 'unknown' — nothing has been observed. */
+  createDevice(input: { model: string; host: string; port: number }): AttendanceDeviceRecord {
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    this.db
+      .query("INSERT INTO attendance_devices (id, model, host, port, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'unknown', ?, ?)")
+      .run(id, input.model, input.host, input.port, now, now);
+    return this.getDevice(id)!;
+  }
+
+  /** Records the terminal's last observed lifecycle state; false when no row matched. */
+  setStatus(id: string, status: AttendanceDeviceStatus): boolean {
+    return this.db
+      .query("UPDATE attendance_devices SET status = ?, updated_at = ? WHERE id = ?")
+      .run(status, nowIso(), id).changes > 0;
+  }
+
+  /**
+   * Removes a terminal and (via ON DELETE CASCADE) its punch history —
+   * removing a data source removes its data, the privacy-correct default.
+   */
+  deleteDevice(id: string): boolean {
+    return this.db.query("DELETE FROM attendance_devices WHERE id = ?").run(id).changes > 0;
+  }
+
+  /** Total terminals registered. */
+  countDevices(): number {
+    return (this.db.query("SELECT count(*) AS n FROM attendance_devices").get() as { n: number }).n;
+  }
+
+  // -- events ---------------------------------------------------------------
+
+  /**
+   * Punch pointers for one terminal, newest first. `olderThan` is an
+   * RFC3339 cursor (strictly-older semantics, same as the DNS query log);
+   * `limit` caps the page (default 200, hard cap 1000).
+   */
+  listEvents(deviceId: string, options: { limit?: number; olderThan?: string | null } = {}): AttendanceEventRecord[] {
+    const limit = Math.min(Math.max(options.limit ?? 200, 1), 1000);
+    const clauses = ["device_id = ?"];
+    const params: Array<string | number> = [deviceId];
+    if (options.olderThan) {
+      clauses.push("at < ?");
+      params.push(options.olderThan);
+    }
+    const rows = this.db
+      .query(`SELECT id, device_id, record_ref, at FROM attendance_events WHERE ${clauses.join(" AND ")} ORDER BY at DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit) as AttendanceEventRow[];
+    return rows.map(rowToAttendanceEvent);
+  }
+
+  /**
+   * Inserts punch pointers for one terminal; returns how many were stored.
+   * Deduplication is the caller's job (a future sync compares refs against
+   * what is already stored) — this repo stays a dumb, transactional sink.
+   */
+  insertEvents(deviceId: string, records: Array<{ recordRef: Record<string, unknown>; at: string }>): number {
+    const store = this.db.transaction((): number => {
+      const insert = this.db.query("INSERT INTO attendance_events (id, device_id, record_ref, at) VALUES (?, ?, ?, ?)");
+      let inserted = 0;
+      for (const record of records) {
+        insert.run(crypto.randomUUID(), deviceId, JSON.stringify(record.recordRef), record.at);
+        inserted += 1;
+      }
+      return inserted;
+    });
+    return store();
+  }
+
+  /** Total stored punch pointers (optionally for one terminal). */
+  countEvents(deviceId?: string): number {
+    if (deviceId) {
+      return (this.db.query("SELECT count(*) AS n FROM attendance_events WHERE device_id = ?").get(deviceId) as { n: number }).n;
+    }
+    return (this.db.query("SELECT count(*) AS n FROM attendance_events").get() as { n: number }).n;
   }
 }

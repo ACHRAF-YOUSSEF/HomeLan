@@ -1139,6 +1139,57 @@ export interface SecurityScanResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Attendance (Phase 7): ZKTeco terminals — strictly separate from network
+// telemetry (audit §12), privacy-constrained (audit §14.6): no biometrics,
+// no raw payloads, access-controlled and audited.
+// ---------------------------------------------------------------------------
+
+/** Lifecycle state of a registered attendance terminal, as last observed. */
+export type AttendanceDeviceStatus = "unknown" | "online" | "offline" | "error";
+
+/**
+ * A registered attendance terminal. `model` is what the operator typed —
+ * until a provider is identified for it, Homelan has no verified knowledge
+ * of the device and says so.
+ */
+export interface AttendanceDeviceRecord {
+  id: string;
+  model: string;
+  host: string;
+  port: number;
+  status: AttendanceDeviceStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * One synced punch record. `recordRef` is a JSON *pointer* (device-local
+ * record id + punch time + whatever a provider safely extracts) — audit
+ * §14.6 forbids biometric collection and raw-payload retention, so this
+ * carries no template, no image, and never the terminal's raw blob.
+ */
+export interface AttendanceEventRecord {
+  id: string;
+  deviceId: string;
+  recordRef: Record<string, unknown>;
+  at: string;
+}
+
+/**
+ * Honest state of the ZKTeco integration surface. `implemented` is true
+ * only when a protocol implementation is actually wired in; while false,
+ * `reason` always says why — registration and reads work (the schema and
+ * API are real), but no terminal has ever been talked to.
+ */
+export interface ZKTecoIntegrationStatus {
+  provider: "zkteco";
+  implemented: boolean;
+  reason: string | null;
+  deviceCount: number;
+  eventCount: number;
+}
+
+// ---------------------------------------------------------------------------
 // Audit + auth + SSE
 // ---------------------------------------------------------------------------
 
@@ -1208,6 +1259,10 @@ export type ApiErrorCode =
   // credential gap is never mistaken for dashboard session expiry.
   | "dns_auth_required"
   | "dns_unreachable"
+  // ZKTeco-terminal equivalents (Phase 7): same discipline — a terminal
+  // credential gap or absence is never dashboard session expiry.
+  | "zkteco_auth_required"
+  | "zkteco_unreachable"
   // The engine command API is not configured or not answering (503).
   | "engine_unreachable"
   | "internal";

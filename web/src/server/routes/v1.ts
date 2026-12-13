@@ -133,6 +133,16 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
             timeout: z.number().optional(),
         })
         .strict(),
+    // ZKTeco attendance registration (commit AE): shape here, semantics
+    // (host characters, port range) in the service where the error can
+    // name the offender. Port is optional — 4370 is the ZKTeco default.
+    "POST /zkteco/devices": z
+        .object({
+            model: z.string().min(1).max(120),
+            host: z.string().min(1).max(253),
+            port: z.number().int().min(1).max(65_535).optional(),
+        })
+        .strict(),
 };
 
 /** Finds the schema for a request, or null when the route has no body contract. */

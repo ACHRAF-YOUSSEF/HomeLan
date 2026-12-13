@@ -700,6 +700,19 @@ describe("RBAC", () => {
         expect(writeGate.status).toBe(200);
         const writePreview = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", action: "block" }) });
         expect(writePreview.status).toBe(403);
+
+        // The ZKTeco surface (commit AE): status and device reads are
+        // viewer-level, but punch *records* are personal data — operator
+        // even to read — and registration is an operational write a viewer
+        // may not perform.
+        const zkStatus = await fetch(`${rbacBase}/api/v1/zkteco`, { headers });
+        expect(zkStatus.status).toBe(200);
+        const zkDevices = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { headers });
+        expect(zkDevices.status).toBe(200);
+        const zkEvents = await fetch(`${rbacBase}/api/v1/zkteco/devices/some-id/events`, { headers });
+        expect(zkEvents.status).toBe(403);
+        const zkRegister = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { method: "POST", headers, body: JSON.stringify({ model: "Nope", host: "10.0.0.99" }) });
+        expect(zkRegister.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {
@@ -759,6 +772,59 @@ describe("RBAC", () => {
         // reads are not: an operator may not stage a change through it.
         const writePreview = await fetch(`${rbacBase}/api/v1/router/writes/preview`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", action: "block" }) });
         expect(writePreview.status).toBe(403);
+
+        // ZKTeco registration is operator-level (no credentials involved):
+        // the register → probe → read → remove flow works end to end, and
+        // the probe fails with the honest 501 — no protocol is implemented.
+        const zkRegister = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { method: "POST", headers, body: JSON.stringify({ model: "RBAC TestTerm", host: "10.9.8.20" }) });
+        expect(zkRegister.status).toBe(201);
+        const zkDevice = await zkRegister.json() as { data: { id: string; port: number; status: string } };
+        expect(zkDevice.data.port).toBe(4370); // the ZKTeco comm default
+        expect(zkDevice.data.status).toBe("unknown");
+
+        const zkTest = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}/test`, { method: "POST", headers });
+        expect(zkTest.status).toBe(501);
+        expect(((await zkTest.json()) as { error: { code: string } }).error.code).toBe("unsupported_operation");
+
+        const zkEvents = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}/events`, { headers });
+        expect(zkEvents.status).toBe(200);
+        const zkEventsBody = await zkEvents.json() as { data: { events: unknown[] } };
+        expect(zkEventsBody.data.events).toEqual([]);
+
+        const zkRemove = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}`, { method: "DELETE", headers });
+        expect(zkRemove.status).toBe(200);
+    });
+
+    test("zkteco surface is honest about having no protocol implemented", async () => {
+        const adminHeaders = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+        // The status read names the gap: registration schema is real, no
+        // protocol is implemented, and the reason says why.
+        const status = await fetch(`${rbacBase}/api/v1/zkteco`, { headers: adminHeaders });
+        expect(status.status).toBe(200);
+        const statusBody = await status.json() as { data: { implemented: boolean; reason: string | null; provider: string } };
+        expect(statusBody.data.provider).toBe("zkteco");
+        expect(statusBody.data.implemented).toBe(false);
+        expect(statusBody.data.reason).toBeTruthy();
+
+        // Unknown terminals are honest 404s — events never pretend to exist
+        // for a device that was never registered.
+        const events = await fetch(`${rbacBase}/api/v1/zkteco/devices/00000000-0000-0000-0000-000000000000/events`, { headers: adminHeaders });
+        expect(events.status).toBe(404);
+
+        // The v1 boundary rejects malformed registration bodies.
+        const badBody = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ model: "T", host: "10.0.0.5", port: "eighty" }) });
+        expect(badBody.status).toBe(400);
+        const unknownField = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ model: "T", host: "10.0.0.5", biometricTemplate: "no" }) });
+        expect(unknownField.status).toBe(400);
+
+        // The registration that happened in the operator test above is in
+        // the audit trail — attendance acts are audited like every write.
+        const audit = await fetch(`${rbacBase}/api/v1/audit?limit=500`, { headers: adminHeaders });
+        expect(audit.status).toBe(200);
+        const auditBody = await audit.json() as { data: { entries: Array<{ action: string }> } };
+        expect(auditBody.data.entries.some((e) => e.action === "zkteco_device_add")).toBe(true);
+        expect(auditBody.data.entries.some((e) => e.action === "zkteco_device_remove")).toBe(true);
     });
 
     test("router write path is admin-only and honest about being disabled", async () => {

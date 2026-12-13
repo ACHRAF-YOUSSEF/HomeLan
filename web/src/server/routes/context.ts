@@ -17,6 +17,7 @@ import type { AlertRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, PolicyRepo, 
 import type { DnsPolicyEngine } from "../../services/dns-policy";
 import type { FlowIngest } from "../../services/flow-ingest";
 import type { SecurityLoop } from "../../services/security-loop";
+import type { ZKTecoService } from "../../services/zkteco-service";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
@@ -67,6 +68,10 @@ export interface AppContext {
     schedules: ScheduleStore;
     /** Dashboard announcements (Phase 6, commit AA — migration 011). */
     announcements: AnnouncementRepo;
+    /** ZKTeco attendance surface (Phase 7 foundation, commit AE — migration
+     *  012). Registration + honest status today; no protocol implemented
+     *  until a terminal model is identified (audit §19). */
+    zkteco: ZKTecoService;
 }
 
 /** Extracts a bearer token from the Authorization header, or null. */
