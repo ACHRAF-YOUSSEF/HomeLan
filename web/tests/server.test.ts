@@ -186,6 +186,26 @@ describe("HTTP surface", () => {
         const querylog = await fetch(`${base}/api/v1/dns/querylog`, { headers });
         expect(querylog.status).toBe(409);
 
+        // Coverage is Homelan's own mirror aggregation — it never probes the
+        // instance and never 409s: unconfigured with an empty mirror is an
+        // honest empty list, and stored history outlives the configuration.
+        const coverageEmpty = await fetch(`${base}/api/v1/dns/coverage`, { headers });
+        expect(coverageEmpty.status).toBe(200);
+        const coverageBody = await coverageEmpty.json() as { data: { coverage: unknown[]; windowHours: number; retentionDays: number } };
+        expect(coverageBody.data.coverage).toEqual([]);
+        expect(coverageBody.data.windowHours).toBe(24);
+        expect(coverageBody.data.retentionDays).toBeGreaterThan(0);
+
+        // Window validation: 1–720 hours, integer only, default 24.
+        const badHours = await fetch(`${base}/api/dns/coverage?hours=0`, { headers });
+        expect(badHours.status).toBe(400);
+        const tooManyHours = await fetch(`${base}/api/dns/coverage?hours=721`, { headers });
+        expect(tooManyHours.status).toBe(400);
+        const floatHours = await fetch(`${base}/api/dns/coverage?hours=2.5`, { headers });
+        expect(floatHours.status).toBe(400);
+        const customWindow = await fetch(`${base}/api/dns/coverage?hours=72`, { headers });
+        expect((await customWindow.json() as { windowHours: number }).windowHours).toBe(72);
+
         // Unknown providers are rejected at the zod boundary.
         const bad = await fetch(`${base}/api/v1/dns`, { method: "PUT", headers, body: JSON.stringify({ provider: "pihole", baseUrl: "http://127.0.0.1:39999", username: "admin" }) });
         expect(bad.status).toBe(400);
@@ -407,6 +427,10 @@ describe("RBAC", () => {
         // DNS policies are operational writes: viewer is out.
         const policyWrite = await fetch(`${rbacBase}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Nope", spec: { blockDomains: [], allowDomains: [] } }) });
         expect(policyWrite.status).toBe(403);
+
+        // Coverage is a read of Homelan's own mirror: viewer may see it.
+        const coverageRead = await fetch(`${rbacBase}/api/dns/coverage`, { headers });
+        expect(coverageRead.status).toBe(200);
 
         // The same gate holds through the v1 surface — reads are viewer-level
         // (minRoleFor's GET rule fires first), writes stay operator-level.

@@ -73,6 +73,28 @@ export async function handleDnsQueryLog(request: Request, ctx: AppContext): Prom
     return jsonResponse({ entries: await ctx.dnsManager.getQueryLog(options) });
 }
 
+/** Upper bound on coverage rows (a LAN's client count, not a paginated log). */
+const COVERAGE_CLIENT_LIMIT = 500;
+
+/**
+ * GET /api/dns/coverage — per-client query volume for a window (audit §16.6:
+ * clients' actual use of Homelan DNS is verified before policies claim
+ * effect). Reads Homelan's own mirror only — never a live probe — so stored
+ * history stays honest while the instance is unreachable, and an unconfigured
+ * instance is not an error: the mirror outlives the configuration. Devices
+ * absent from the result did not use this DNS in the window at all.
+ */
+export function handleDnsCoverage(request: Request, ctx: AppContext): Response {
+    const params = new URL(request.url).searchParams;
+    const hours = validatedHours(params.get("hours"));
+    const sinceIso = new Date(Date.now() - hours * 3_600_000).toISOString();
+    return jsonResponse({
+        coverage: ctx.dnsQueries.coverage({ sinceIso, limit: COVERAGE_CLIENT_LIMIT }),
+        windowHours: hours,
+        retentionDays: ctx.config.dnsQueryRetentionDays,
+    });
+}
+
 /** GET /api/dns/clients — persistent clients of the DNS instance. */
 export async function handleDnsClients(ctx: AppContext): Promise<Response> {
     if (!ctx.dnsManager.configured) throw new HttpError(409, "conflict", "no DNS provider configured");
@@ -313,6 +335,14 @@ function validatedSearch(value: string | null): string | null {
     const trimmed = value.trim();
     if (trimmed.length > 256) badRequest("search must be at most 256 characters");
     return trimmed;
+}
+
+function validatedHours(value: string | null): number {
+    if (value === null) return 24;
+    if (!/^\d{1,3}$/.test(value.trim())) badRequest("hours must be a positive integer");
+    const hours = Number(value.trim());
+    if (hours < 1 || hours > 720) badRequest("hours must be between 1 and 720");
+    return hours;
 }
 
 function validatedReasons(values: string[]): string[] {

@@ -513,6 +513,26 @@ export interface DnsQueryEntry {
   answerDnssec: string | null;
 }
 
+/**
+ * Per-client DNS coverage for one window (audit §16.6): who is *actually*
+ * sending queries to the DNS instance, aggregated from Homelan's own query
+ * mirror — never a live probe. A device missing from this list did not use
+ * Homelan's DNS in the window at all (DoH, VPN, a hardcoded resolver, or no
+ * DNS configured), so no DNS policy can reach it. That absence is the honest
+ * coverage signal, never a claim about the device's health.
+ */
+export interface DnsCoverageEntry {
+  clientIp: string;
+  /** Most recent instance-side persistent-client label in the window; null when unmatched. */
+  clientName: string | null;
+  /** Device UUID resolved at ingest time (a snapshot); null when unresolved or deleted. */
+  clientDeviceId: string | null;
+  queries: number;
+  blocked: number;
+  firstAt: string;
+  lastAt: string;
+}
+
 /** Safe-search engine toggles as reported by the DNS instance. */
 export interface DnsSafeSearch {
   enabled: boolean;

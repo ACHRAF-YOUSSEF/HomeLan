@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../src/db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../src/db/migrations";
 import { DeviceRepo, DnsProviderRepo, DnsQueryRepo } from "../src/db/repos";
+import type { DnsQueryInsert } from "../src/db/repos";
 import { DnsQueryLogIngest, isBlockingReason } from "../src/services/dns-query-log";
 import type { DnsQueryLogIngestOptions, DnsQueryLogSource } from "../src/services/dns-query-log";
 import type { SafeDnsConfig } from "../src/services/dns-manager";
@@ -313,5 +314,105 @@ describe("DnsQueryLogIngest (commit P)", () => {
         expect(ingest.status().running).toBe(false);
         ingest.start(); // a stopped instance stays stopped
         expect(ingest.status().running).toBe(false);
+    });
+});
+// ---------------------------------------------------------------------------
+// Client coverage (commit S, audit §16.6)
+// ---------------------------------------------------------------------------
+
+function makeInsert(overrides: Partial<DnsQueryInsert> = {}): DnsQueryInsert {
+    return {
+        provider: "adguard",
+        clientIp: "10.0.0.5",
+        clientName: "laptop",
+        clientDeviceId: null,
+        domain: "example.com",
+        qtype: "A",
+        qclass: "IN",
+        responseStatus: "OK",
+        reason: "Unfiltered",
+        blocked: false,
+        answers: ["93.184.216.34"],
+        cached: false,
+        elapsedMs: 5,
+        upstream: null,
+        rules: [],
+        answerDnssec: null,
+        proto: "udp",
+        at: iso(BASE_MS),
+        ...overrides,
+    };
+}
+
+function coverageRepo(): { db: ReturnType<typeof openDatabase>; repo: DnsQueryRepo } {
+    const db = openDatabase(":memory:");
+    runMigrations(db, BUNDLED_MIGRATIONS_DIR);
+    return { db, repo: new DnsQueryRepo(db) };
+}
+
+/**
+ * `client_device_id` carries a real FK to devices(id), so coverage fixtures
+ * seed the device rows first. `DeviceRepo.insert` generates its own UUID,
+ * which tests cannot predict — a minimal raw insert keeps the ids stable.
+ */
+function seedDevice(db: ReturnType<typeof openDatabase>, id: string, ip: string): void {
+    db.query("INSERT INTO devices (id, ip) VALUES (?, ?)").run(id, ip);
+}
+
+describe("DnsQueryRepo.coverage (commit S)", () => {
+    test("empty mirror is an empty list — coverage never invents clients", () => {
+        const { repo } = coverageRepo();
+        expect(repo.coverage({ sinceIso: iso(BASE_MS), limit: 500 })).toEqual([]);
+    });
+
+    test("aggregates counts, blocks, and window boundaries per client", () => {
+        const { db, repo } = coverageRepo();
+        seedDevice(db, "dev-a", "10.0.0.5");
+        const beforeWindow = iso(BASE_MS - 3_600_000);
+        repo.insertMany([
+            makeInsert({ clientIp: "10.0.0.5", clientDeviceId: "dev-a", clientName: "laptop", domain: "a.example", at: iso(BASE_MS + 60_000) }),
+            makeInsert({ clientIp: "10.0.0.5", clientDeviceId: "dev-a", clientName: "laptop", domain: "b.example", blocked: true, reason: "FilteredBlackList", at: iso(BASE_MS + 120_000) }),
+            makeInsert({ clientIp: "10.0.0.5", clientDeviceId: "dev-a", clientName: "laptop", domain: "c.example", at: beforeWindow }),
+            makeInsert({ clientIp: "10.0.0.9", clientDeviceId: null, clientName: null, domain: "d.example", blocked: true, reason: "Denied", proto: "tcp", qtype: "AAAA", at: iso(BASE_MS + 30_000) }),
+        ]);
+
+        // Highest volume first; the pre-window row is excluded entirely.
+        expect(repo.coverage({ sinceIso: iso(BASE_MS), limit: 500 })).toEqual([
+            { clientIp: "10.0.0.5", clientName: "laptop", clientDeviceId: "dev-a", queries: 2, blocked: 1, firstAt: iso(BASE_MS + 60_000), lastAt: iso(BASE_MS + 120_000) },
+            { clientIp: "10.0.0.9", clientName: null, clientDeviceId: null, queries: 1, blocked: 1, firstAt: iso(BASE_MS + 30_000), lastAt: iso(BASE_MS + 30_000) },
+        ]);
+    });
+
+    test("DHCP churn reports as separate rows, never a guessed merge", () => {
+        const { db, repo } = coverageRepo();
+        // The FK only requires the ids to exist; devices.ip is unique, so the
+        // two snapshots of the same client sit on placeholder ips.
+        seedDevice(db, "dev-old", "10.0.0.5");
+        seedDevice(db, "dev-new", "10.0.0.6");
+        repo.insertMany([
+            makeInsert({ clientIp: "10.0.0.5", clientDeviceId: "dev-old", domain: "a.example", at: iso(BASE_MS) }),
+            makeInsert({ clientIp: "10.0.0.5", clientDeviceId: "dev-new", domain: "b.example", at: iso(BASE_MS + 60_000) }),
+        ]);
+
+        const coverage = repo.coverage({ sinceIso: iso(BASE_MS), limit: 500 });
+        expect(coverage).toHaveLength(2);
+        expect(coverage.map((entry) => entry.clientDeviceId).sort()).toEqual(["dev-new", "dev-old"]);
+    });
+
+    test("limit caps the rows and the busiest clients win", () => {
+        const { db, repo } = coverageRepo();
+        const rows: DnsQueryInsert[] = [];
+        for (let i = 0; i < 5; i++) {
+            seedDevice(db, `dev-${i}`, `10.0.1.${i}`);
+            for (let j = 0; j <= i; j++) {
+                rows.push(makeInsert({ clientIp: `10.0.1.${i}`, clientDeviceId: `dev-${i}`, domain: `d${j}.example`, at: iso(BASE_MS + j * 1000) }));
+            }
+        }
+        repo.insertMany(rows);
+
+        const coverage = repo.coverage({ sinceIso: iso(BASE_MS), limit: 2 });
+        expect(coverage).toHaveLength(2);
+        expect(coverage[0].clientIp).toBe("10.0.1.4"); // 5 queries
+        expect(coverage[1].clientIp).toBe("10.0.1.3"); // 4 queries
     });
 });

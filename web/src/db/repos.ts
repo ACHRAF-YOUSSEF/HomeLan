@@ -9,6 +9,7 @@ import type {
   DeviceEventKind,
   DeviceGroup,
   DeviceRecord,
+  DnsCoverageEntry,
   DnsProfileSpec,
   DnsSyncStateRecord,
   DnsSyncStatus,
@@ -1042,6 +1043,51 @@ export class DnsQueryRepo {
   count(): number {
     return (this.db.query("SELECT count(*) AS n FROM dns_queries").get() as { n: number }).n;
   }
+
+  /**
+   * Per-client coverage for a window (audit §16.6): query volume per client
+   * IP, aggregated from the mirror only — never a live probe, so stored
+   * history stays honest while an instance is unreachable. Grouping keeps
+   * the ingest-time device-id snapshot as-is: one IP whose snapshot changed
+   * mid-window (DHCP churn) reports as two rows rather than a guessed merge.
+   */
+  coverage(options: { sinceIso: string; limit: number }): DnsCoverageEntry[] {
+    const rows = this.db
+      .query(
+        `SELECT client_ip,
+                client_device_id,
+                count(*) AS queries,
+                sum(blocked) AS blocked,
+                max(client_name) AS client_name,
+                min(at) AS first_at,
+                max(at) AS last_at
+           FROM dns_queries
+          WHERE at >= ?
+          GROUP BY client_ip, client_device_id
+          ORDER BY queries DESC, client_ip ASC
+          LIMIT ?`,
+      )
+      .all(options.sinceIso, options.limit) as DnsCoverageRow[];
+    return rows.map((row) => ({
+      clientIp: row.client_ip,
+      clientName: row.client_name,
+      clientDeviceId: row.client_device_id,
+      queries: row.queries,
+      blocked: row.blocked,
+      firstAt: row.first_at,
+      lastAt: row.last_at,
+    }));
+  }
+}
+
+interface DnsCoverageRow {
+  client_ip: string;
+  client_device_id: string | null;
+  queries: number;
+  blocked: number;
+  client_name: string | null;
+  first_at: string;
+  last_at: string;
 }
 // ---------------------------------------------------------------------------
 // DNS policies (commit Q, migration 007): the authoritative policy store.

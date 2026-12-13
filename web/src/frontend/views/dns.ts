@@ -1,8 +1,8 @@
-import { Activity, Globe, Play, Search } from "lucide";
+import { Activity, Globe, Play, Search, Users } from "lucide";
 import type { ViewModule } from "../view-types";
 import { store } from "../store";
 import type { DnsPolicyListState } from "../store";
-import type { DnsQueryEntry, DnsStatus } from "../../shared/types";
+import type { DeviceRecord, DnsCoverageEntry, DnsQueryEntry, DnsStatus } from "../../shared/types";
 import { confirmModal, esc, fmtDateTime, iconSvg, toast } from "../ui";
 import { DNS_LIMITS_HTML, syncPoliciesNow, syncStateBadge } from "./dns-shared";
 
@@ -26,6 +26,26 @@ interface QueryLogPage {
 let queryLog: QueryLogPage | null = null;
 let qlSearch = "";
 let qlReason = "";
+
+/**
+ * Loaded coverage page (commit S, audit §16.6): same module-state reason as
+ * the query log — live re-renders must not wipe a loaded page.
+ */
+interface CoverageState {
+    entries: DnsCoverageEntry[];
+    windowHours: number;
+    retentionDays: number;
+    error: string | null;
+    loading: boolean;
+}
+let coverage: CoverageState | null = null;
+
+const COVERAGE_WINDOWS: Array<[number, string]> = [
+    [1, "Last hour"],
+    [24, "Last 24 hours"],
+    [168, "Last 7 days"],
+    [720, "Last 30 days"],
+];
 
 const PAGE_SIZE = 100;
 
@@ -101,6 +121,11 @@ const module: ViewModule = {
         </div>
 
         <div class="card" style="margin-top:16px">
+            <h3>${iconSvg(Users, "", 15)} Client coverage</h3>
+            ${coverageBlock()}
+        </div>
+
+        <div class="card" style="margin-top:16px">
             <h3>${iconSvg(Search, "", 15)} Query log</h3>
             <p class="card-sub">The DNS instance's own log, mirrored read-only. It shows queries the instance actually saw — devices that bypass it (DoH, VPN, hardcoded resolvers) never appear here, and that absence is honest evidence of the bypass, not of health.</p>
             ${queryLogBlock(dns)}
@@ -147,6 +172,7 @@ const module: ViewModule = {
             const act = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-act]")?.dataset.act;
             if (act === "ql-load") void loadQueryLog(root, false);
             else if (act === "ql-more") void loadQueryLog(root, true);
+            else if (act === "cov-load") void loadCoverage(root);
         });
 
         const searchInput = root.querySelector<HTMLInputElement>("#ql-search");
@@ -235,6 +261,127 @@ function queryLogTable(page: QueryLogPage): string {
         ? `<div style="margin-top:8px"><button class="btn btn-sm" type="button" data-act="ql-more">Load older</button></div>`
         : "";
     return `<div class="table-wrap" style="max-height:480px;overflow-y:auto"><table class="data"><thead><tr><th>Time</th><th>Client</th><th>Question</th><th>Verdict</th><th>Reason</th><th>Upstream</th></tr></thead><tbody>${rows}</tbody></table></div>${more}`;
+}
+
+// ---------------------------------------------------------------------------
+// Client coverage (commit S, audit §16.6)
+// ---------------------------------------------------------------------------
+
+async function loadCoverage(root: Element): Promise<void> {
+    const box = root.querySelector<HTMLElement>("#cov-box");
+    if (!box) return;
+    const select = root.querySelector<HTMLSelectElement>("#cov-window");
+    const hours = select ? Number(select.value) : 24;
+    coverage = { entries: [], windowHours: hours, retentionDays: coverage?.retentionDays ?? 30, error: null, loading: true };
+    box.innerHTML = `<span class="spinner"></span> Loading…`;
+
+    try {
+        const data = await store.request<{ coverage: DnsCoverageEntry[]; windowHours: number; retentionDays: number }>(`/api/v1/dns/coverage?hours=${hours}`);
+        coverage = { entries: data.coverage, windowHours: data.windowHours, retentionDays: data.retentionDays, error: null, loading: false };
+        box.innerHTML = coverageBody(coverage);
+    } catch (error) {
+        coverage = { entries: [], windowHours: hours, retentionDays: coverage?.retentionDays ?? 30, error: (error as Error).message, loading: false };
+        box.innerHTML = `<div class="notice err">${esc(coverage.error)}</div>`;
+    }
+}
+
+function coverageBlock(): string {
+    return `
+        <p class="card-sub">Which clients are <strong>actually sending DNS queries to Homelan's resolver</strong> in a window — measured from Homelan's own mirrored query log, never a live probe, so the picture stays honest while the instance is unreachable. A device that never appears did not use this DNS at all (DoH, VPN, a hardcoded resolver, or no DNS configured), and no DNS policy can reach it. Coverage is mirrored history: it outlives the instance configuration and is pruned after the retention window.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+            <select id="cov-window" class="input" style="max-width:180px">
+                ${COVERAGE_WINDOWS.map(([hours, label]) => `<option value="${hours}" ${coverage?.windowHours === hours ? "selected" : ""}>${label}</option>`).join("")}
+            </select>
+            <button class="btn btn-sm" type="button" data-act="cov-load">Load coverage</button>
+        </div>
+        <div id="cov-box">${coverage ? coverageBody(coverage) : `<p class="dim">Pick a window and press “Load coverage” — no live probe is made; only the mirror is read.</p>`}</div>`;
+}
+
+function coverageBody(page: CoverageState): string {
+    if (page.loading) return `<span class="spinner"></span> Loading…`;
+    if (page.error !== null) return `<div class="notice err">${esc(page.error)}</div>`;
+
+    const retentionNote = page.windowHours > page.retentionDays * 24
+        ? `<p class="card-sub" style="color:var(--warn)">The window exceeds the ${page.retentionDays}-day retention — older mirrored rows are pruned, so this can only show what survived.</p>`
+        : "";
+
+    const table = page.entries.length === 0
+        ? `<p class="dim">No client sent a query to Homelan's DNS in this window — either nothing used this resolver, or the mirror holds nothing for it.</p>`
+        : `<div class="table-wrap" style="max-height:360px;overflow-y:auto"><table class="data">
+            <thead><tr><th>Client</th><th>Queries</th><th>Blocked</th><th>First seen</th><th>Last seen</th></tr></thead>
+            <tbody>${page.entries.map(coverageRow).join("")}</tbody>
+        </table></div>`;
+
+    return `${retentionNote}${table}${unobservedBlock(page)}`;
+}
+
+function coverageRow(entry: DnsCoverageEntry): string {
+    const device = entry.clientDeviceId ? store.state.devices.find((d) => d.id === entry.clientDeviceId) : undefined;
+    const name = device?.hostname ?? entry.clientName;
+    const label = name
+        ? `${esc(name)}${entry.clientIp !== name ? ` <span class="mono dim" style="font-size:11px">${esc(entry.clientIp)}</span>` : ""}`
+        : `<span class="mono">${esc(entry.clientIp)}</span>`;
+    return `<tr>
+        <td>${label}</td>
+        <td>${entry.queries}</td>
+        <td>${entry.blocked > 0 ? `<span class="badge err">${entry.blocked}</span>` : `<span class="dim">0</span>`}</td>
+        <td class="dim mono" style="font-size:12px">${esc(fmtDateTime(entry.firstAt))}</td>
+        <td class="dim mono" style="font-size:12px">${esc(fmtDateTime(entry.lastAt))}</td>
+    </tr>`;
+}
+
+/** Concrete device ids a policy's assignments target (group members expanded). */
+function assignedDeviceIds(policyId: string): string[] {
+    const policy = store.state.dnsPolicies?.policies.find((p) => p.id === policyId);
+    if (!policy) return [];
+    const ids: string[] = [];
+    for (const assignment of policy.assignments) {
+        if (assignment.targetType === "device") {
+            ids.push(assignment.targetId);
+        } else {
+            const group = store.state.groups.find((g) => g.id === assignment.targetId);
+            for (const ip of group?.memberIps ?? []) {
+                const device = store.state.devices.find((d) => d.ip === ip);
+                if (device?.id) ids.push(device.id);
+            }
+        }
+    }
+    return [...new Set(ids)];
+}
+
+/**
+ * Cross-reference: devices that hold a dns_profile policy but did not send a
+ * single query to Homelan's resolver in the loaded window. The policy is
+ * applied to them in the store, but it cannot take effect until they
+ * actually use this DNS — say so plainly rather than implying coverage.
+ */
+function unobservedBlock(page: CoverageState): string {
+    const policies = store.state.dnsPolicies;
+    if (!policies || policies.policies.length === 0) return "";
+
+    const observed = new Set(page.entries.map((e) => e.clientDeviceId).filter((id): id is string => id !== null));
+    const observedIps = new Set(page.entries.map((e) => e.clientIp));
+
+    const sections = policies.policies
+        .map((policy) => {
+            const deviceIds = policy.kind === "dns_profile" ? assignedDeviceIds(policy.id) : [];
+            const missing = deviceIds
+                .map((id) => store.state.devices.find((d) => d.id === id))
+                .filter((d): d is DeviceRecord => d !== undefined && d.id != null && !observed.has(d.id) && !observedIps.has(d.ip));
+            if (missing.length === 0) return "";
+            const names = missing.map((d) => esc(d.hostname ?? d.ip)).join(", ");
+            return `<li><strong>${esc(policy.name)}</strong> — ${names} sent no queries to this DNS in the window, so the policy has not taken effect for them yet.</li>`;
+        })
+        .filter((section) => section !== "")
+        .join("");
+
+    if (sections === "") return "";
+    return `
+        <div class="notice warn" style="margin-top:12px">
+            <p><strong>Assigned a policy but not observed using this DNS:</strong></p>
+            <ul style="margin:6px 0 0 18px;padding:0">${sections}</ul>
+            <p class="dim" style="margin-top:6px">A DNS policy only reaches clients whose queries Homelan's resolver actually sees — these devices bypass it, or have not queried through it in the window (a sleeping laptop is not a bypass; re-check after they wake).</p>
+        </div>`;
 }
 
 // ---------------------------------------------------------------------------

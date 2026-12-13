@@ -89,9 +89,10 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     // Query-log mirror: pulls from the DNS instance on a timer into SQLite
     // (ingestion only — never the policy store), with its own retention.
     const dnsProviders = new DnsProviderRepo(db);
+    const dnsQueries = new DnsQueryRepo(db);
     const dnsIngest = new DnsQueryLogIngest(
         dnsManager,
-        { queries: new DnsQueryRepo(db), providers: dnsProviders, devices: deviceRepo },
+        { queries: dnsQueries, providers: dnsProviders, devices: deviceRepo },
         { retentionDays: config.dnsQueryRetentionDays },
     );
     // Policy reconciliation (commit Q): SQLite is authoritative; the engine
@@ -124,7 +125,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsPolicies, dnsSyncState, dnsPolicyEngine, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, control, schedules },
         bootstrapped,
     };
 }
@@ -249,6 +250,7 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "DELETE" && !sub) return dns.handleDnsClear(scoped);
             if (method === "POST" && sub === "test") return dns.handleDnsTest(scoped);
             if (method === "GET" && sub === "querylog") return dns.handleDnsQueryLog(request, scoped);
+            if (method === "GET" && sub === "coverage") return dns.handleDnsCoverage(request, scoped);
             if (method === "GET" && sub === "clients") return dns.handleDnsClients(scoped);
             if (method === "GET" && sub === "filtering") return dns.handleDnsFiltering(scoped);
             if (method === "GET" && sub === "rewrites") return dns.handleDnsRewrites(scoped);
