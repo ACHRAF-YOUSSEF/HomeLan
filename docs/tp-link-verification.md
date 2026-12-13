@@ -219,8 +219,9 @@ handshake over the wired provider code:
    `unsupported` (not implemented) on purpose.
 4. **The write path itself** — gated behind the `enableFirewallControl`
    opt-in and audit §17.3 (admin approval + preview + validation + rollback +
-   audit). Reads are now verified in-code (§17.1 satisfied), so the opt-in
-   proposal is unblocked — but it waits for the operator's explicit decision.
+   audit). Reads are verified in-code (§17.1 satisfied), but the operator
+   decided 2026-12-13 to **keep the router read-only for now**; the opt-in
+   can be enabled later from connection settings.
 5. **Per-client traffic statistics** — this firmware exposes none through
    any interface we could verify; `getTraffic()` refuses with
    `unsupported_operation`, and the UI states the capture-source limits

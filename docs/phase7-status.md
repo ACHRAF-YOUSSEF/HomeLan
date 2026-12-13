@@ -90,14 +90,14 @@ No test requires a live device or router (audit §20).
   sysauth cookie auth, `load` operation). Reads now verify in-code
   (§17.1 satisfied): full protocol notes in `docs/tp-link-verification.md`.
   The write path stays gated behind the `enableFirewallControl` opt-in and
-  §17.3's approval flow — the opt-in proposal is unblocked and awaits the
-  operator's explicit decision.
+  §17.3's approval flow. Operator decision 2026-12-13: **keep read-only
+  for now** — the opt-in can be enabled later from connection settings once
+  reads-in-production justify it.
 - Real-LAN office inventory accuracy (Phase 6 exit criterion).
 
 ## Next
 
-- **User-side (the only unblockers):** identify the ZKTeco model; decide
-  whether to enable the TP-Link router-write opt-in (reads are verified).
+- **User-side (the only unblocker):** identify the ZKTeco model.
 - **When a model is identified:** implement the adapter against its
   documented protocol, wire `pullRecords` into a sync path with ref-based
   dedup (the repo is deliberately a dumb sink — dedup is the sync's job),
