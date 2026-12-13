@@ -114,6 +114,16 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
             enableWriteControl: z.boolean().optional(),
         })
         .strict(),
+    // Office probe: the body is optional in spirit — {} (or an omitted
+    // body on the unversioned surface) probes every known device, and an
+    // explicit host list probes those. v1 always needs the JSON object
+    // shape, so callers send at least {}.
+    "POST /office/probe": z
+        .object({
+            hosts: z.array(z.string()).optional(),
+            timeout: z.number().optional(),
+        })
+        .strict(),
 };
 
 /** Finds the schema for a request, or null when the route has no body contract. */

@@ -525,6 +525,23 @@ export class DeviceStore {
         return true;
     }
 
+    /**
+     * Guarantees a device row for this IP, creating an honest placeholder
+     * (never seen, no evidence) when none exists — used by the office probe
+     * for explicitly declared hosts, so operator intent is never dropped.
+     * Returns null only when the device is unknown and no persistence is
+     * attached (in-memory-only stores cannot mint rows).
+     */
+    ensureDevice(ip: string): DeviceRecord | null {
+        const existing = this.devices.get(ip);
+        if (existing) return existing;
+        if (!this.persistence) return null;
+        this.persistence.devices.ensurePlaceholder(ip);
+        const record = this.persistence.devices.get(ip);
+        if (record) this.devices.set(ip, record);
+        return record ?? null;
+    }
+
     get(ip: string): DeviceRecord | undefined {
         return this.devices.get(ip);
     }

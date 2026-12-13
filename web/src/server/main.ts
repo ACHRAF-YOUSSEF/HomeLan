@@ -33,6 +33,7 @@ import * as traffic from "./routes/traffic-routes";
 import * as security from "./routes/security-routes";
 import * as control from "./routes/control-routes";
 import * as announcements from "./routes/announcement-routes";
+import * as office from "./routes/office-routes";
 import { v1Dispatch } from "./routes/v1";
 
 /**
@@ -191,6 +192,9 @@ function minRoleFor(method: string, segments: string[]): UserRole {
     // A manual security tick is an operational act (like capture control);
     // the security reads (status, anomaly feed) stay viewer-level.
     if (resource === "security" && method === "POST") return "operator";
+    // Office probing is an operational act (like scanning); the office
+    // inventory reads (commit AC) stay viewer-level via the GET rule.
+    if (resource === "office" && method === "POST") return "operator";
     if (resource === "devices" && method === "PATCH") return "operator";
     if (resource === "alerts" && method === "POST") return "operator"; // dismissing is an operational act
     if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
@@ -356,6 +360,11 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "GET" && !id) return announcements.handleAnnouncementList(scoped);
             if (method === "POST" && !id) return announcements.handleAnnouncementCreate(request, scoped);
             if (method === "DELETE" && id && !segments[3]) return announcements.handleAnnouncementDelete(id, scoped);
+            break;
+        }
+        case "office": {
+            const sub = segments[2];
+            if (method === "POST" && sub === "probe" && !segments[3]) return office.handleOfficeProbe(request, scoped);
             break;
         }
     }

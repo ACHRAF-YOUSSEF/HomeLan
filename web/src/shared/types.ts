@@ -4,6 +4,8 @@
  * can never drift apart silently.
  */
 
+import type { OfficeRoleSuggestion, OfficeServiceHint } from "./office-services";
+
 // ---------------------------------------------------------------------------
 // Devices
 // ---------------------------------------------------------------------------
@@ -296,6 +298,40 @@ export interface PortScanResult {
   duration_ms: number;
   open_count: number;
   results: Array<{ port: number; open: boolean }>;
+}
+
+// ---------------------------------------------------------------------------
+// Office probe (Phase 6, commit AB)
+// ---------------------------------------------------------------------------
+
+/**
+ * One probed host in an office probe result. `openPorts`/`hints`/`roles`
+ * are evidence-backed suggestions only — an open port is never proof of
+ * what runs there, and nothing here ever changes a device's category.
+ * `error` is set when the engine call for this host failed; a host with an
+ * error has no observations, honest zeros.
+ */
+export interface OfficeProbeHostResult {
+  host: string;
+  openPorts: number[];
+  hints: OfficeServiceHint[];
+  roles: OfficeRoleSuggestion[];
+  /** Whether the open-port evidence landed on a device row. */
+  persisted: boolean;
+  /** Why evidence did not persist, when it did not (hostname targets, etc.). */
+  persistNote: string | null;
+  error: string | null;
+}
+
+export interface OfficeProbeResult {
+  /** Where the target list came from: explicit hosts, or known devices. */
+  targetMode: "explicit" | "known-devices";
+  targetCount: number;
+  /** True when known devices exceeded the probe cap and were truncated. */
+  truncated: boolean;
+  /** The preset that was scanned — the response never hides its own scope. */
+  presetPorts: number[];
+  hosts: OfficeProbeHostResult[];
 }
 
 // ---------------------------------------------------------------------------

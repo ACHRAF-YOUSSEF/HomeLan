@@ -417,6 +417,28 @@ describe("HTTP surface", () => {
         expect(audit.entries.some((e) => e.action === "announcement_delete" && e.result === "ok")).toBe(true);
     });
 
+    test("office probe fails honestly without an engine, and validates its targets", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        // Bad targets are refused before any engine call.
+        const badHost = await fetch(`${base}/api/v1/office/probe`, { method: "POST", headers, body: JSON.stringify({ hosts: ["not a host!"] }) });
+        expect(badHost.status).toBe(400);
+        const tooMany = await fetch(`${base}/api/v1/office/probe`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ hosts: Array.from({ length: 33 }, (_, i) => `10.0.${i}.1`) }),
+        });
+        expect(tooMany.status).toBe(400);
+
+        // With the engine unconfigured (this suite never has one), an
+        // explicit probe surfaces the engine's own honest 503 — no fake
+        // port data, no wall of per-host zeros that look like observations.
+        const probe = await fetch(`${base}/api/v1/office/probe`, { method: "POST", headers, body: JSON.stringify({ hosts: ["10.0.0.5"] }) });
+        expect(probe.status).toBe(503);
+        const body = await probe.json() as { error: { code: string; message: string } };
+        expect(body.error.code).toBe("engine_unreachable");
+    });
+
     test("groups round-trip through SQLite and clean up after themselves", async () => {
         const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
@@ -655,6 +677,10 @@ describe("RBAC", () => {
         expect(annPost.status).toBe(403);
         const annDel = await fetch(`${rbacBase}/api/v1/announcements/whatever`, { method: "DELETE", headers });
         expect(annDel.status).toBe(403);
+
+        // Office probing is operational: a viewer may not start it.
+        const officeProbe = await fetch(`${rbacBase}/api/v1/office/probe`, { method: "POST", headers, body: "{}" });
+        expect(officeProbe.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {
@@ -702,6 +728,13 @@ describe("RBAC", () => {
         expect(annPost.status).toBe(403);
         const annDel = await fetch(`${rbacBase}/api/v1/announcements/whatever`, { method: "DELETE", headers });
         expect(annDel.status).toBe(403);
+
+        // Office probing is operator-level: the gate passes and the
+        // unconfigured engine fails honestly (503), not 403. An explicit
+        // host keeps this independent of whatever the RBAC data dir knows.
+        const officeProbe = await fetch(`${rbacBase}/api/v1/office/probe`, { method: "POST", headers, body: JSON.stringify({ hosts: ["10.9.8.7"] }) });
+        expect(officeProbe.status).toBe(503);
+        expect(((await officeProbe.json()) as { error: { code: string } }).error.code).toBe("engine_unreachable");
     });
 
     test("announcement audiences hide targeted notes from other roles", async () => {

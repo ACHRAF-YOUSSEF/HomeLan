@@ -109,6 +109,16 @@ export class DeviceRepo {
     return row ? rowToDevice(row) : undefined;
   }
 
+  /**
+   * Creates a never-seen placeholder row for an IP when none exists
+   * (commit AB, office probe): operator-declared targets must not lose
+   * their probe evidence. The placeholder claims nothing — no MAC, no
+   * reachability. Returns false when a row for the IP already exists.
+   */
+  ensurePlaceholder(ip: string): boolean {
+    return ensurePlaceholderDevice(this.db, ip);
+  }
+
   /** Inserts a brand-new device row (first scan sighting or overlay import). */
   insert(record: DeviceRecord): void {
     this.db
