@@ -203,10 +203,14 @@ export async function v1Dispatch(
 
     const response = await route(forwarded, ctx);
 
-    // Success envelope; errors and non-JSON responses (e.g. SSE during the
-    // migration window) pass through untouched.
+    // Success envelope; errors, non-JSON responses (e.g. SSE during the
+    // migration window) and downloads pass through untouched. Attachment
+    // responses (the ZKTeco export, commit AF) are files, not RPC replies —
+    // wrapping them in {data} would corrupt the artifact and drop its
+    // Content-Disposition.
     const contentType = response.headers.get("Content-Type") ?? "";
-    if (!response.ok || !contentType.includes("application/json")) return response;
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    if (!response.ok || !contentType.includes("application/json") || disposition.startsWith("attachment")) return response;
     const data = await response.json();
     return new Response(JSON.stringify({ data }), {
         status: response.status,

@@ -415,6 +415,7 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
                 if (!id && method === "GET") return zkteco.handleZKTecoDeviceList(scoped);
                 if (!id && method === "POST") return zkteco.handleZKTecoDeviceCreate(request, scoped);
                 if (id && method === "DELETE" && !segments[4]) return zkteco.handleZKTecoDeviceRemove(id, scoped);
+                if (id && method === "GET" && segments[4] === "events" && segments[5] === "export") return zkteco.handleZKTecoDeviceEventsExport(id, request, scoped);
                 if (id && method === "GET" && segments[4] === "events") return zkteco.handleZKTecoDeviceEvents(id, request, scoped);
                 if (id && method === "POST" && segments[4] === "test") return zkteco.handleZKTecoDeviceTest(id, scoped);
             }

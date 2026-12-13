@@ -66,6 +66,33 @@ export function handleZKTecoDeviceEvents(id: string, request: Request, ctx: AppC
 }
 
 /**
+ * GET /api(/v1)/zkteco/devices/:id/events/export?format=json|csv —
+ * one terminal's punch history as a JSON envelope or CSV download
+ * (audit §12: export = JSON/CSV per entity). Operator-level like the
+ * events read itself — export is access to the same personal data.
+ */
+export function handleZKTecoDeviceEventsExport(id: string, request: Request, ctx: AppContext): Response {
+    const deviceId = decodeURIComponent(id);
+    const url = new URL(request.url);
+    const formatParam = url.searchParams.get("format");
+    if (formatParam !== null && formatParam !== "json" && formatParam !== "csv") {
+        throw new HttpError(400, "bad_request", "format must be 'json' or 'csv'");
+    }
+
+    const exportResult = ctx.zkteco.exportEvents(actorOf(ctx), deviceId, { format: formatParam ?? "json" });
+
+    // Same attachment for both formats — an export is a download, and
+    // personal data never sits in a cache.
+    return new Response(exportResult.body, {
+        headers: {
+            "Content-Type": exportResult.contentType,
+            "Content-Disposition": `attachment; filename="${exportResult.filename}"`,
+            "Cache-Control": "no-store",
+        },
+    });
+}
+
+/**
  * POST /api(/v1)/zkteco/devices/:id/test — connectivity probe. Today this
  * always answers 501 with the reason named (no protocol implemented); the
  * attempt is audited either way so probe history is real.

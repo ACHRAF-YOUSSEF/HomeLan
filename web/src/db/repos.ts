@@ -1993,6 +1993,19 @@ export class AttendanceRepo {
   }
 
   /**
+   * Newest-first punch pointers for an export, capped at `max` (hard cap
+   * 100k). This is deliberately NOT the paging ceiling of listEvents —
+   * exports fetch history in one pass; the caller decides the cap and
+   * reports truncation honestly.
+   */
+  listEventsForExport(deviceId: string, max: number): AttendanceEventRecord[] {
+    const rows = this.db
+      .query("SELECT id, device_id, record_ref, at FROM attendance_events WHERE device_id = ? ORDER BY at DESC, rowid DESC LIMIT ?")
+      .all(deviceId, Math.min(Math.max(Math.trunc(max), 1), 100_000)) as AttendanceEventRow[];
+    return rows.map(rowToAttendanceEvent);
+  }
+
+  /**
    * Inserts punch pointers for one terminal; returns how many were stored.
    * Deduplication is the caller's job (a future sync compares refs against
    * what is already stored) — this repo stays a dumb, transactional sink.

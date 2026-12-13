@@ -711,6 +711,8 @@ describe("RBAC", () => {
         expect(zkDevices.status).toBe(200);
         const zkEvents = await fetch(`${rbacBase}/api/v1/zkteco/devices/some-id/events`, { headers });
         expect(zkEvents.status).toBe(403);
+        const zkExport = await fetch(`${rbacBase}/api/v1/zkteco/devices/some-id/events/export`, { headers });
+        expect(zkExport.status).toBe(403); // export is the same personal data
         const zkRegister = await fetch(`${rbacBase}/api/v1/zkteco/devices`, { method: "POST", headers, body: JSON.stringify({ model: "Nope", host: "10.0.0.99" }) });
         expect(zkRegister.status).toBe(403);
     });
@@ -791,6 +793,28 @@ describe("RBAC", () => {
         const zkEventsBody = await zkEvents.json() as { data: { events: unknown[] } };
         expect(zkEventsBody.data.events).toEqual([]);
 
+        // Export is operator-level like the events read (same personal
+        // data, different shape): a JSON download by default and CSV on
+        // request, both attachment-flagged and cache-free. The JSON body
+        // IS the file envelope (device/count/total/truncated/events), not
+        // a {data: …} API wrapper — it is the artifact, not an RPC reply.
+        const zkExportJson = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}/events/export`, { headers });
+        expect(zkExportJson.status).toBe(200);
+        expect(zkExportJson.headers.get("content-type")).toContain("application/json");
+        expect(zkExportJson.headers.get("content-disposition")).toContain("attachment;");
+        expect(zkExportJson.headers.get("cache-control")).toBe("no-store");
+        const zkExportBody = await zkExportJson.json() as { count: number; truncated: boolean };
+        expect(zkExportBody.count).toBe(0);
+        expect(zkExportBody.truncated).toBe(false);
+
+        const zkExportCsv = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}/events/export?format=csv`, { headers });
+        expect(zkExportCsv.status).toBe(200);
+        expect(zkExportCsv.headers.get("content-type")).toContain("text/csv");
+        expect((await zkExportCsv.text()).startsWith("id,at,record_ref")).toBe(true);
+
+        const zkExportBad = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}/events/export?format=xml`, { headers });
+        expect(zkExportBad.status).toBe(400);
+
         const zkRemove = await fetch(`${rbacBase}/api/v1/zkteco/devices/${zkDevice.data.id}`, { method: "DELETE", headers });
         expect(zkRemove.status).toBe(200);
     });
@@ -825,6 +849,9 @@ describe("RBAC", () => {
         const auditBody = await audit.json() as { data: { entries: Array<{ action: string }> } };
         expect(auditBody.data.entries.some((e) => e.action === "zkteco_device_add")).toBe(true);
         expect(auditBody.data.entries.some((e) => e.action === "zkteco_device_remove")).toBe(true);
+        // The export the operator ran is in the trail too — reading punch
+        // history is an access, and accesses are audited.
+        expect(auditBody.data.entries.some((e) => e.action === "zkteco_events_export")).toBe(true);
     });
 
     test("router write path is admin-only and honest about being disabled", async () => {

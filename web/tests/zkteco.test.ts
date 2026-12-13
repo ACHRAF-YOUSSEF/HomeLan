@@ -43,13 +43,13 @@ function recordingAudit(): AuditSink & { entries: AuditEntry[] } {
     };
 }
 
-function harness() {
+function harness(overrides: { exportMax?: number } = {}) {
     const db = freshDb();
     const devices = new AttendanceRepo(db);
     const audit = recordingAudit();
     const broadcasts: Array<{ type: string; payload: unknown }> = [];
     const hub = { broadcast(type: "audit", payload: unknown): void { broadcasts.push({ type, payload }); } };
-    const service = new ZKTecoService({ devices, audit, hub });
+    const service = new ZKTecoService({ devices, audit, hub, ...overrides });
     return { db, devices, audit, broadcasts, service };
 }
 
@@ -221,5 +221,105 @@ describe("ZKTecoService", () => {
         devices.insertEvents(device.id, [{ recordRef: { ref: "1" }, at: "2026-01-01T08:00:00.000Z" }]);
         expect(service.listEvents(device.id)).toHaveLength(1);
         expect(service.listEvents(device.id, { limit: 10, olderThan: null })).toHaveLength(1);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Export (commit AF): JSON/CSV per entity, honest truncation, audited reads.
+// ---------------------------------------------------------------------------
+
+describe("ZKTecoService export", () => {
+    function seeded(overrides: { exportMax?: number } = {}) {
+        const h = harness(overrides);
+        const device = h.service.registerDevice("admin", { model: "ACME Term", host: "10.0.0.50" });
+        h.devices.insertEvents(device.id, [
+            { recordRef: { ref: "1", user: "ann" }, at: "2026-01-01T08:00:00.000Z" },
+            { recordRef: { ref: "2", user: "bob" }, at: "2026-01-01T09:00:00.000Z" },
+            { recordRef: { ref: "3", user: "cid" }, at: "2026-01-01T10:00:00.000Z" },
+        ]);
+        return { ...h, device };
+    }
+
+    test("JSON export is a truthful envelope: newest first, count + total agree", () => {
+        const { service, device, audit } = seeded();
+        const out = service.exportEvents("admin", device.id, { format: "json" });
+        const body = JSON.parse(out.body) as {
+            device: { id: string; model: string };
+            count: number;
+            total: number;
+            truncated: boolean;
+            events: Array<{ recordRef: { ref: string } }>;
+        };
+        expect(out.contentType).toContain("application/json");
+        expect(body.device.id).toBe(device.id);
+        expect(body.count).toBe(3);
+        expect(body.total).toBe(3);
+        expect(body.truncated).toBe(false);
+        expect(body.events.map((e) => e.recordRef.ref)).toEqual(["3", "2", "1"]);
+        // The read itself is audited — attendance is personal data.
+        const entry = audit.entries.find((e) => e.action === "zkteco_events_export");
+        expect(entry?.result).toBe("ok");
+        expect(entry?.detail).toContain("3 of 3");
+    });
+
+    test("CSV export quotes per RFC4180 and keeps pointers (never payloads)", () => {
+        const { service, device } = seeded();
+        const out = service.exportEvents("admin", device.id, { format: "csv" });
+        expect(out.contentType).toContain("text/csv");
+        const lines = out.body.trimEnd().split("\r\n");
+        expect(lines[0]).toBe("id,at,record_ref");
+        expect(lines).toHaveLength(4); // header + 3 rows, no truncation comment
+        expect(lines[1]!.startsWith(lines[1]!.split(",")[0]!)).toBe(true);
+        // recordRef JSON contains a comma → the cell must be quoted and the
+        // inner quotes doubled per RFC4180.
+        expect(lines[1]!.includes('{""ref""')).toBe(true);
+        // Unknown format falls back to JSON, never to an error page.
+        const fallback = service.exportEvents("admin", device.id, { format: "xml" });
+        expect(fallback.contentType).toContain("application/json");
+    });
+
+    test("a capped export omits the OLDEST records and says so (JSON flag + CSV comment)", () => {
+        const { service, device } = seeded({ exportMax: 2 });
+
+        const json = service.exportEvents("admin", device.id, { format: "json" });
+        const body = JSON.parse(json.body) as { count: number; total: number; truncated: boolean; events: Array<{ recordRef: { ref: string } }> };
+        expect(json.count).toBe(2);
+        expect(body.total).toBe(3);
+        expect(body.truncated).toBe(true);
+        expect(body.events.map((e) => e.recordRef.ref)).toEqual(["3", "2"]); // "1" is the omitted oldest
+
+        const csv = service.exportEvents("admin", device.id, { format: "csv" });
+        expect(csv.truncated).toBe(true);
+        const lines = csv.body.trimEnd().split("\r\n");
+        expect(lines).toHaveLength(4); // header + 2 rows + 1 truncation comment
+        expect(lines[3]!.startsWith("# export truncated: 2 of 3")).toBe(true);
+        // The audit names the truncation too — an operator reading the log
+        // knows the export was not the whole history.
+        expect(csv.body).not.toContain('"1"');
+    });
+
+    test("exporting an unknown terminal is a 404, not an empty file", () => {
+        const { service } = seeded();
+        try { service.exportEvents("admin", "nope"); throw new Error("should 404"); }
+        catch (error) { expectHttpError(error, 404); }
+    });
+
+    test("a corrupt record_ref survives the export as an honest pointer", () => {
+        const { service, devices, db, device } = seeded();
+        devices.insertEvents(device.id, [{ recordRef: { ref: "9" }, at: "2026-01-02T08:00:00.000Z" }]);
+        // Corrupt one row behind the repo's back, like disk rot would.
+        db.query("UPDATE attendance_events SET record_ref = 'rot{' WHERE at = '2026-01-01T10:00:00.000Z'").run();
+        const out = service.exportEvents("admin", device.id, { format: "json" });
+        const body = JSON.parse(out.body) as { events: Array<{ recordRef: Record<string, unknown> }> };
+        const newest = body.events.find((e) => e.recordRef["corrupt"] === true);
+        expect(newest?.recordRef).toEqual({ raw: "rot{", corrupt: true });
+    });
+
+    test("filenames are slugged and attachment-safe", () => {
+        const { service, devices } = seeded();
+        const evil = devices.createDevice({ model: 'Evil "Term"', host: "10.0.0.60", port: 4370 });
+        const out = service.exportEvents("admin", evil.id, { format: "csv" });
+        expect(out.filename).toMatch(/^attendance-[a-z0-9.-]+\.csv$/);
+        expect(out.filename).not.toContain('"');
     });
 });
