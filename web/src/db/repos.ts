@@ -1379,3 +1379,261 @@ export class DnsSyncStateRepo {
       .run(input.providerId, input.policyRevision, input.lastSyncAt, input.status, input.error, JSON.stringify(input.appliedRules));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Traffic: flow mirror + capture-source registry (commit U, migration 008)
+// ---------------------------------------------------------------------------
+
+/** One flow to upsert (already mapped from an engine flow row). */
+export interface TrafficFlowInsert {
+  srcIp: string;
+  dstIp: string;
+  srcDeviceId: string | null;
+  dstDeviceId: string | null;
+  srcPort: number | null;
+  dstPort: number | null;
+  proto: string;
+  service: string | null;
+  bytes: number;
+  packets: number;
+  firstAt: string;
+  lastAt: string;
+  captureSource: string;
+  direction: string;
+}
+
+/** A stored flow row, mapped back for reads. */
+export interface TrafficFlowRecord {
+  id: number;
+  srcIp: string;
+  dstIp: string;
+  srcDeviceId: string | null;
+  dstDeviceId: string | null;
+  srcPort: number | null;
+  dstPort: number | null;
+  proto: string;
+  service: string | null;
+  bytes: number;
+  packets: number;
+  firstAt: string;
+  lastAt: string;
+  captureSource: string;
+  direction: string;
+}
+
+interface TrafficFlowRow {
+  id: number;
+  src_ip: string;
+  dst_ip: string;
+  src_device_id: string | null;
+  dst_device_id: string | null;
+  src_port: number | null;
+  dst_port: number | null;
+  proto: string;
+  service: string | null;
+  bytes: number;
+  packets: number;
+  first_at: string;
+  last_at: string;
+  capture_source: string;
+  direction: string;
+}
+
+function mapTrafficFlowRow(row: TrafficFlowRow): TrafficFlowRecord {
+  return {
+    id: row.id,
+    srcIp: row.src_ip,
+    dstIp: row.dst_ip,
+    srcDeviceId: row.src_device_id,
+    dstDeviceId: row.dst_device_id,
+    srcPort: row.src_port,
+    dstPort: row.dst_port,
+    proto: row.proto,
+    service: row.service,
+    bytes: row.bytes,
+    packets: row.packets,
+    firstAt: row.first_at,
+    lastAt: row.last_at,
+    captureSource: row.capture_source,
+    direction: row.direction,
+  };
+}
+
+const TRAFFIC_FLOW_COLUMNS =
+  "id, src_ip, dst_ip, src_device_id, dst_device_id, src_port, dst_port, proto, service, bytes, packets, first_at, last_at, capture_source, direction";
+
+/**
+ * The flow mirror (migration 008). Upsert semantics, honestly derived from
+ * the engine's contract: the engine's aggregates are session-cumulative, so
+ * a re-ingested flow REPLACES bytes/packets/window wholesale, while the
+ * device links are ingest-time snapshots that are never rewritten once set
+ * (COALESCE keeps an existing snapshot; SET NULL keeps the row when the
+ * device disappears). Retention prunes by `last_at` age.
+ */
+export class TrafficFlowRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Bulk upsert; returns how many rows were touched (inserted or updated).
+   * One transaction for the whole batch. Device links arrive pre-resolved
+   * (the ingest service snapshots them) and are never rewritten once set.
+   */
+  upsertMany(rows: TrafficFlowInsert[]): number {
+    if (rows.length === 0) return 0;
+    const insert = this.db.query(
+      `INSERT INTO traffic_flows
+         (src_ip, dst_ip, src_device_id, dst_device_id, src_port, dst_port, proto, service,
+          bytes, packets, first_at, last_at, capture_source, direction)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (src_ip, dst_ip, src_port_key, dst_port_key, proto, capture_source)
+       DO UPDATE SET
+         bytes = excluded.bytes,
+         packets = excluded.packets,
+         first_at = excluded.first_at,
+         last_at = excluded.last_at,
+         service = excluded.service,
+         direction = excluded.direction,
+         src_device_id = COALESCE(traffic_flows.src_device_id, excluded.src_device_id),
+         dst_device_id = COALESCE(traffic_flows.dst_device_id, excluded.dst_device_id)`,
+    );
+    let touched = 0;
+    const store = this.db.transaction((): number => {
+      for (const row of rows) {
+        touched += insert.run(
+          row.srcIp,
+          row.dstIp,
+          row.srcDeviceId,
+          row.dstDeviceId,
+          row.srcPort,
+          row.dstPort,
+          row.proto,
+          row.service,
+          row.bytes,
+          row.packets,
+          row.firstAt,
+          row.lastAt,
+          row.captureSource,
+          row.direction,
+        ).changes;
+      }
+      return touched;
+    });
+    return store();
+  }
+
+  /** Retention: deletes flows whose window closed before the cutoff; returns the count. */
+  pruneBefore(cutoffIso: string): number {
+    return this.db.query("DELETE FROM traffic_flows WHERE last_at < ?").run(cutoffIso).changes;
+  }
+
+  /** Newest-window first, capped, with optional filters (the traffic view's read side). */
+  list(options: { limit: number; srcIp?: string; dstIp?: string; deviceId?: string; proto?: string }): TrafficFlowRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (options.srcIp) {
+      clauses.push("src_ip = ?");
+      params.push(options.srcIp);
+    }
+    if (options.dstIp) {
+      clauses.push("dst_ip = ?");
+      params.push(options.dstIp);
+    }
+    if (options.deviceId) {
+      clauses.push("(src_device_id = ? OR dst_device_id = ?)");
+      params.push(options.deviceId, options.deviceId);
+    }
+    if (options.proto) {
+      clauses.push("proto = ?");
+      params.push(options.proto);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(`SELECT ${TRAFFIC_FLOW_COLUMNS} FROM traffic_flows ${where} ORDER BY last_at DESC, id DESC LIMIT ?`)
+      .all(...params, options.limit) as TrafficFlowRow[];
+    return rows.map(mapTrafficFlowRow);
+  }
+
+  count(): number {
+    return (this.db.query("SELECT count(*) AS n FROM traffic_flows").get() as { n: number }).n;
+  }
+}
+
+/** A capture-source registry row (migration 008). */
+export interface CaptureSourceRow {
+  id: number;
+  kind: string;
+  interface: string | null;
+  active: boolean;
+  error: string | null;
+  status_json: string | null;
+  last_seen_at: string | null;
+}
+
+/**
+ * Registry of capture sources Homelan has actually talked to (audit §12).
+ * One row per (kind, interface) — interface NULL-safe via the generated
+ * key column. `status_json`/`last_seen_at` are a last-known-state cache for
+ * offline display, never a claim of current capture.
+ */
+export class CaptureSourceRepo {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Upserts the engine capture row from the newest status snapshot. The
+   * engine captures on exactly one interface at a time, so the registry
+   * keeps exactly one engine_capture row: a changed interface REPLACES the
+   * old row rather than accumulating history (this table is a status
+   * cache, not a log). A successful poll clears the recorded error.
+   */
+  upsertEngine(statusJson: string, interfaceName: string | null, active: boolean, seenAt: string): number {
+    this.db.transaction((): void => {
+      this.db
+        .query("DELETE FROM capture_sources WHERE kind = 'engine_capture' AND interface_key IS NOT ?")
+        .run(interfaceName ?? "");
+      this.db
+        .query(
+          `INSERT INTO capture_sources (kind, interface, active, error, status_json, last_seen_at)
+           VALUES ('engine_capture', ?, ?, NULL, ?, ?)
+           ON CONFLICT (kind, interface_key) DO UPDATE SET
+             active = excluded.active,
+             error = NULL,
+             status_json = excluded.status_json,
+             last_seen_at = excluded.last_seen_at`,
+        )
+        .run(interfaceName, active ? 1 : 0, statusJson, seenAt);
+    })();
+    const row = this.db
+      .query("SELECT id FROM capture_sources WHERE kind = 'engine_capture' AND interface_key = ?")
+      .get(interfaceName ?? "") as { id: number } | null;
+    return row?.id ?? 0;
+  }
+
+  /**
+   * Records a polling failure on the engine row(s) without touching the
+   * status cache or the last-known active flag — an unreachable engine does
+   * not mean capture stopped. Inserts a placeholder row when the engine has
+   * never been polled successfully yet.
+   */
+  recordEngineError(message: string): void {
+    const updated = this.db
+      .query("UPDATE capture_sources SET error = ? WHERE kind = 'engine_capture'")
+      .run(message).changes;
+    if (updated === 0) {
+      this.db
+        .query(
+          `INSERT INTO capture_sources (kind, interface, active, error, status_json, last_seen_at)
+           VALUES ('engine_capture', NULL, 0, ?, NULL, NULL)`,
+        )
+        .run(message);
+    }
+  }
+
+  list(): CaptureSourceRow[] {
+    const rows = this.db
+      .query(
+        `SELECT id, kind, interface, active, error, status_json, last_seen_at FROM capture_sources ORDER BY id`,
+      )
+      .all() as Array<Omit<CaptureSourceRow, "active"> & { active: number }>;
+    return rows.map((row) => ({ ...row, active: row.active === 1 }));
+  }
+}

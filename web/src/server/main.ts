@@ -7,7 +7,7 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AuditRepo, CaptureSourceRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, TrafficFlowRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
@@ -15,6 +15,7 @@ import { RouterManager } from "../services/router-manager";
 import { DnsManager } from "../services/dns-manager";
 import { DnsQueryLogIngest } from "../services/dns-query-log";
 import { DnsPolicyEngine } from "../services/dns-policy";
+import { FlowIngest } from "../services/flow-ingest";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
@@ -106,6 +107,18 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
         { reconcileIntervalMs: config.dnsPolicySyncIntervalSeconds * 1000 },
     );
 
+    // Traffic-flow mirror (commit U): pulls the engine's aggregated capture
+    // flows into SQLite on a timer (the engine never persists), upserts the
+    // capture-source registry row, and prunes by retention. No-ops while the
+    // engine is unconfigured and records honest errors while unreachable.
+    const trafficFlows = new TrafficFlowRepo(db);
+    const captureSources = new CaptureSourceRepo(db);
+    const flowIngest = new FlowIngest(engine, {
+        flows: trafficFlows,
+        sources: captureSources,
+        devices: deviceRepo,
+    }, { retentionDays: config.flowRetentionDays });
+
     // Schedule executor is injected after ControlService because the two are
     // mutually dependent; wire the callback through a mutable holder.
     let control: ControlService | null = null;
@@ -125,7 +138,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, trafficFlows, captureSources, control, schedules },
         bootstrapped,
     };
 }
@@ -389,6 +402,9 @@ ctx.dnsIngest.start();
 // Policy reconcile timer: no-ops while no DNS instance is configured or write
 // control is off; the manual sync endpoint is never gated.
 ctx.dnsPolicyEngine.start();
+// Start the traffic-flow mirror loop (commit U). It no-ops while the engine
+// is unconfigured and only ingests flows while an actual capture is running.
+ctx.flowIngest.start();
 if (ctx.dnsManager.configured) {
     console.log(`[portwatch] DNS query-log mirror active (retention ${ctx.config.dnsQueryRetentionDays} day(s))`);
     console.log(
@@ -413,6 +429,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         ctx.watch.detach();
         ctx.dnsIngest.stop(); // the mirror loop is dashboard-local
         ctx.dnsPolicyEngine.stop(); // likewise the reconcile timer
+        ctx.flowIngest.stop(); // likewise the flow-mirror loop
         ctx.hub.stop(); // close live sockets with a proper 1001 first
         server.stop(true);
         process.exit(0);

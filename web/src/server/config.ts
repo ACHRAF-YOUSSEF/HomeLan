@@ -31,6 +31,12 @@ export interface AppConfig {
    * sync endpoint is never gated.
    */
   dnsPolicySyncIntervalSeconds: number;
+  /**
+   * Retention window (days) for the local traffic-flow mirror
+   * (HOMELAN_FLOW_RETENTION_DAYS). The engine holds its aggregates in
+   * memory only; this prunes the dashboard-side mirror, never the engine.
+   */
+  flowRetentionDays: number;
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -71,6 +77,7 @@ export function loadConfig(): AppConfig {
     engineToken: process.env["HOMELAN_ENGINE_TOKEN"]?.trim() || null,
     dnsQueryRetentionDays: positiveInt(process.env["HOMELAN_DNS_QUERY_RETENTION_DAYS"], 30),
     dnsPolicySyncIntervalSeconds: positiveInt(process.env["HOMELAN_DNS_POLICY_SYNC_INTERVAL_SECONDS"], 60),
+    flowRetentionDays: positiveInt(process.env["HOMELAN_FLOW_RETENTION_DAYS"], 30),
   };
 }
 

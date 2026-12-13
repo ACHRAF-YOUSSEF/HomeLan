@@ -67,6 +67,45 @@ export interface EngineWatchStatus {
   } | null;
 }
 
+/** Engine capture snapshot — flat snake_case, see crates/homelan-engine/src/capture.rs. */
+export interface EngineCaptureStatus {
+  running: boolean;
+  interface: string | null;
+  started_at: string | null;
+  frames_seen: number;
+  frames_dropped: number;
+  parse_errors: number;
+  flows: number;
+  flows_evicted: number;
+  max_flows: number;
+  /** §18 visibility limits, verbatim from the engine — always present. */
+  visibility_note: string;
+}
+
+/** One aggregated engine flow (wire shape of GET /v1/flows entries). */
+export interface EngineFlow {
+  src_ip: string;
+  dst_ip: string;
+  proto: string; // tcp, udp, icmp, ip/N
+  src_port: number | null;
+  dst_port: number | null;
+  /** Port-based guess by the engine; null when unknown — never authoritative. */
+  service: string | null;
+  bytes: number;
+  packets: number;
+  first_at: string;
+  last_at: string;
+  direction: "out" | "in" | "segment";
+  capture_source: string;
+}
+
+/** Response envelope of GET /v1/flows. */
+export interface EngineFlowsResponse {
+  flows: EngineFlow[];
+  count: number;
+  visibility_note: string;
+}
+
 export class EngineClient {
   private readonly baseUrl: string | null;
   private readonly token: string | null;
@@ -217,5 +256,54 @@ export class EngineClient {
   ): Promise<EngineWatchStatus> {
     const envelope = await this.request<{ status: EngineWatchStatus }>(method, path, body);
     return envelope.status;
+  }
+
+  // -----------------------------------------------------------------------
+  // capture endpoints (Phase 4)
+  // -----------------------------------------------------------------------
+
+  /** Current engine capture state (GET /v1/capture/status). */
+  async captureStatus(): Promise<EngineCaptureStatus> {
+    const envelope = await this.request<{ status: EngineCaptureStatus }>(
+      "GET",
+      "/v1/capture/status",
+      undefined,
+      PROBE_TIMEOUT_MS,
+    );
+    return envelope.status;
+  }
+
+  /**
+   * POST /v1/capture/start — empty body captures on the default interface.
+   * Fails honestly (EngineError, kind "http", code capture_failed) on an
+   * unknown interface or a missing CAP_NET_RAW; nothing is faked.
+   */
+  async captureStart(interfaceName?: string): Promise<EngineCaptureStatus> {
+    const body = interfaceName ? { interface: interfaceName } : {};
+    const envelope = await this.request<{ status: EngineCaptureStatus }>(
+      "POST",
+      "/v1/capture/start",
+      body,
+    );
+    return envelope.status;
+  }
+
+  /** POST /v1/capture/stop — 400 (EngineError) when no session is running. */
+  async captureStop(): Promise<EngineCaptureStatus> {
+    const envelope = await this.request<{ status: EngineCaptureStatus }>(
+      "POST",
+      "/v1/capture/stop",
+      {},
+    );
+    return envelope.status;
+  }
+
+  /**
+   * Aggregate flows from the running capture (GET /v1/flows). The engine
+   * caps `limit` at 5000 and validates `since`; the mirror pulls the full
+   * window it can hold each tick.
+   */
+  async flows(limit = 5000): Promise<EngineFlowsResponse> {
+    return this.request<EngineFlowsResponse>("GET", `/v1/flows?limit=${limit}`);
   }
 }
