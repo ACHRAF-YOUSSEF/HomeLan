@@ -9,10 +9,18 @@ import type {
   DeviceEventKind,
   DeviceGroup,
   DeviceRecord,
+  DnsProfileSpec,
+  DnsSyncStateRecord,
+  DnsSyncStatus,
   HistoryScan,
   IdentityKind,
   InternetAccessState,
   ObservationSource,
+  PolicyAssignmentInput,
+  PolicyAssignmentRecord,
+  PolicyHistoryRecord,
+  PolicyKind,
+  PolicyRecord,
   ScanSource,
   ScannedDevice,
   ServiceSeed,
@@ -46,6 +54,7 @@ interface DeviceRow {
 
 function rowToDevice(row: DeviceRow): DeviceRecord {
   return {
+    id: row.id,
     ip: row.ip,
     hostname: row.hostname,
     mac: row.mac,
@@ -252,6 +261,12 @@ export class DeviceRepo {
   }
 
   /** The permanent UUID for an IP, or undefined when no row claims it. */
+  /** Lookup by the permanent UUID identity (policy assignment targets). */
+  byId(id: string): DeviceRecord | undefined {
+    const row = this.db.query("SELECT * FROM devices WHERE id = ?").get(id) as DeviceRow | null;
+    return row ? rowToDevice(row) : undefined;
+  }
+
   idForIp(ip: string): string | undefined {
     const row = this.db.query("SELECT id FROM devices WHERE ip = ?").get(ip) as { id: string } | undefined;
     return row?.id;
@@ -832,6 +847,21 @@ export class DnsProviderRepo {
         .get(kind, baseUrl) as DnsProviderRow | null) ?? undefined
     );
   }
+
+  /**
+   * Ensures the registry row exists (without touching the status cache) and
+   * returns its id — used by callers that need the sync-state anchor before
+   * any successful ingestion tick has run.
+   */
+  ensure(kind: string, baseUrl: string): number {
+    this.db
+      .query("INSERT OR IGNORE INTO dns_providers (kind, base_url, status_json, last_checked_at) VALUES (?, ?, NULL, NULL)")
+      .run(kind, baseUrl);
+    const row = this.db
+      .query("SELECT id FROM dns_providers WHERE kind = ? AND base_url = ?")
+      .get(kind, baseUrl) as { id: number } | null;
+    return row?.id ?? 0;
+  }
 }
 
 /** One query-log row to insert (already mapped from a provider entry). */
@@ -1011,5 +1041,295 @@ export class DnsQueryRepo {
 
   count(): number {
     return (this.db.query("SELECT count(*) AS n FROM dns_queries").get() as { n: number }).n;
+  }
+}
+// ---------------------------------------------------------------------------
+// DNS policies (commit Q, migration 007): the authoritative policy store.
+//
+// Invariants enforced here (in one transaction per mutation):
+//   * every mutation bumps the policy revision counter (system_settings key
+//     'policy_revision') so reconciliation can always tell "policy changed
+//     since last sync";
+//   * every mutation appends a policy_history row with a before/after diff;
+//   * assignment targets are validated to exist (target_id is polymorphic and
+//     cannot carry a DB-level FK);
+//   * duplicate assignments within one policy are rejected, not merged.
+// ---------------------------------------------------------------------------
+
+const POLICY_REVISION_KEY = "policy_revision";
+
+interface PolicyRow {
+  id: string;
+  kind: string;
+  name: string;
+  spec_json: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PolicyAssignmentRow {
+  policy_id: string;
+  target_type: string;
+  target_id: string;
+  priority: number;
+  valid_from: string | null;
+  valid_until: string | null;
+}
+
+function mapPolicyAssignment(row: PolicyAssignmentRow): PolicyAssignmentRecord {
+  return {
+    policyId: row.policy_id,
+    targetType: row.target_type as PolicyAssignmentRecord["targetType"],
+    targetId: row.target_id,
+    priority: row.priority,
+    validFrom: row.valid_from,
+    validUntil: row.valid_until,
+  };
+}
+
+export class PolicyRepo {
+  constructor(private readonly db: Database) {}
+
+  // ------------------------------------------------------------- revision
+
+  /** The current policy revision (0 until the first mutation). */
+  currentRevision(): number {
+    const row = this.db
+      .query("SELECT value FROM system_settings WHERE key = ?")
+      .get(POLICY_REVISION_KEY) as { value: string } | null;
+    if (!row) return 0;
+    try {
+      const value = JSON.parse(row.value);
+      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0; // a corrupt counter must never brick the store; it restarts at 1
+    }
+  }
+
+  private bumpRevision(): number {
+    const next = this.currentRevision() + 1;
+    this.db
+      .query(
+        `INSERT INTO system_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(POLICY_REVISION_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  // -------------------------------------------------------------- history
+
+  private appendHistory(policyId: string, action: PolicyHistoryRecord["action"], actor: string, diff: unknown): void {
+    this.db
+      .query("INSERT INTO policy_history (policy_id, action, actor, diff_json, at) VALUES (?, ?, ?, ?, ?)")
+      .run(policyId, action, actor, JSON.stringify(diff), nowIso());
+  }
+
+  /** One policy's change trail, newest first. */
+  historyFor(policyId: string): PolicyHistoryRecord[] {
+    const rows = this.db
+      .query("SELECT id, policy_id, action, actor, diff_json, at FROM policy_history WHERE policy_id = ? ORDER BY id DESC")
+      .all(policyId) as Array<{ id: number; policy_id: string; action: string; actor: string; diff_json: string | null; at: string }>;
+    return rows.map((row) => ({
+      id: row.id,
+      policyId: row.policy_id,
+      action: row.action as PolicyHistoryRecord["action"],
+      actor: row.actor,
+      diff: row.diff_json === null ? null : (JSON.parse(row.diff_json) as unknown),
+      at: row.at,
+    }));
+  }
+
+  // ------------------------------------------------------------- validate
+
+  /** Throws when an assignment target does not exist (polymorphic FK stand-in). */
+  private requireTarget(targetType: PolicyAssignmentInput["targetType"], targetId: string): void {
+    const table = targetType === "device" ? "devices" : "device_groups";
+    const found = this.db.query(`SELECT 1 FROM ${table} WHERE id = ?`).get(targetId);
+    if (!found) {
+      throw new Error(`assignment target '${targetId}' is not an existing ${targetType === "device" ? "device" : "group"}`);
+    }
+  }
+
+  private insertAssignments(policyId: string, assignments: PolicyAssignmentInput[]): void {
+    const seen = new Set<string>();
+    for (const assignment of assignments) {
+      const key = `${assignment.targetType}:${assignment.targetId}`;
+      if (seen.has(key)) throw new Error(`duplicate assignment for ${key}`);
+      seen.add(key);
+      this.requireTarget(assignment.targetType, assignment.targetId);
+      this.db
+        .query(
+          `INSERT INTO policy_assignments (policy_id, target_type, target_id, priority, valid_from, valid_until)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          policyId,
+          assignment.targetType,
+          assignment.targetId,
+          Number.isFinite(assignment.priority) ? Math.trunc(assignment.priority) : 0,
+          assignment.validFrom ?? null,
+          assignment.validUntil ?? null,
+        );
+    }
+  }
+
+  // ----------------------------------------------------------------- CRUD
+
+  /** All policies with their assignments (stable order: creation, then id). */
+  list(): PolicyRecord[] {
+    const policies = this.db.query("SELECT * FROM policies ORDER BY created_at, id").all() as PolicyRow[];
+    const assignments = this.db
+      .query("SELECT * FROM policy_assignments ORDER BY priority DESC, target_type, target_id")
+      .all() as PolicyAssignmentRow[];
+    const byPolicy = new Map<string, PolicyAssignmentRecord[]>();
+    for (const row of assignments) {
+      const list = byPolicy.get(row.policy_id) ?? [];
+      list.push(mapPolicyAssignment(row));
+      byPolicy.set(row.policy_id, list);
+    }
+    return policies.map((row) => this.toRecord(row, byPolicy.get(row.id) ?? []));
+  }
+
+  get(id: string): PolicyRecord | undefined {
+    const row = this.db.query("SELECT * FROM policies WHERE id = ?").get(id) as PolicyRow | null;
+    if (!row) return undefined;
+    const assignments = (this.db
+      .query("SELECT * FROM policy_assignments WHERE policy_id = ? ORDER BY priority DESC, target_type, target_id")
+      .all(id) as PolicyAssignmentRow[]).map(mapPolicyAssignment);
+    return this.toRecord(row, assignments);
+  }
+
+  private toRecord(row: PolicyRow, assignments: PolicyAssignmentRecord[]): PolicyRecord {
+    let spec: DnsProfileSpec = { blockDomains: [], allowDomains: [] };
+    try {
+      const parsed = JSON.parse(row.spec_json) as DnsProfileSpec;
+      if (Array.isArray(parsed?.blockDomains) && Array.isArray(parsed?.allowDomains)) spec = parsed;
+    } catch {
+      // A corrupt spec degrades to empty rather than bricking every read;
+      // the engine refuses to enforce it and says so.
+    }
+    return {
+      id: row.id,
+      kind: row.kind as PolicyKind,
+      name: row.name,
+      spec,
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      assignments,
+    };
+  }
+
+  create(input: { kind: PolicyKind; name: string; spec: DnsProfileSpec; createdBy: string | null; assignments?: PolicyAssignmentInput[] }, actor: string): PolicyRecord {
+    const id = crypto.randomUUID();
+    const at = nowIso();
+    const name = input.name.trim().slice(0, 80);
+    if (!name) throw new Error("policy name is required");
+    this.db.transaction(() => {
+      this.db
+        .query("INSERT INTO policies (id, kind, name, spec_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, input.kind, name, JSON.stringify(input.spec), input.createdBy, at, at);
+      this.insertAssignments(id, input.assignments ?? []);
+      this.appendHistory(id, "created", actor, { after: { kind: input.kind, name, spec: input.spec, assignments: input.assignments ?? [] } });
+      this.bumpRevision();
+    })();
+    return this.get(id)!;
+  }
+
+  /**
+   * Partial update: `name`/`spec` when provided, `assignments` replaces the
+   * full set when provided (admission-list style, like the rule slot itself).
+   */
+  update(id: string, patch: { name?: string; spec?: DnsProfileSpec; assignments?: PolicyAssignmentInput[] }, actor: string): PolicyRecord | undefined {
+    const before = this.get(id);
+    if (!before) return undefined;
+    const at = nowIso();
+    const name = patch.name === undefined ? before.name : patch.name.trim().slice(0, 80);
+    if (!name) throw new Error("policy name is required");
+    const spec = patch.spec ?? before.spec;
+    this.db.transaction(() => {
+      this.db
+        .query("UPDATE policies SET name = ?, spec_json = ?, updated_at = ? WHERE id = ?")
+        .run(name, JSON.stringify(spec), at, id);
+      if (patch.assignments !== undefined) {
+        this.db.query("DELETE FROM policy_assignments WHERE policy_id = ?").run(id);
+        this.insertAssignments(id, patch.assignments);
+      }
+      this.appendHistory(id, "updated", actor, {
+        before: { name: before.name, spec: before.spec, assignments: before.assignments },
+        after: { name, spec, ...(patch.assignments !== undefined ? { assignments: patch.assignments } : {}) },
+      });
+      this.bumpRevision();
+    })();
+    return this.get(id);
+  }
+
+  remove(id: string, actor: string): boolean {
+    const before = this.get(id);
+    if (!before) return false;
+    this.db.transaction(() => {
+      this.appendHistory(id, "deleted", actor, { before: { name: before.name, spec: before.spec, kind: before.kind } });
+      this.db.query("DELETE FROM policies WHERE id = ?").run(id); // assignments cascade
+      this.bumpRevision();
+    })();
+    return true;
+  }
+}
+
+export interface DnsSyncStateInput {
+  providerId: number;
+  policyRevision: number;
+  lastSyncAt: string;
+  status: DnsSyncStatus;
+  error: string | null;
+  appliedRules: string[];
+}
+
+/**
+ * Reconciliation state per DNS instance (migration 007). One row per
+ * registered provider; `record` upserts the outcome of the latest sync
+ * attempt — it is the most recent state, never a log (the policy_history and
+ * the app audit stream carry the trail).
+ */
+export class DnsSyncStateRepo {
+  constructor(private readonly db: Database) {}
+
+  get(providerId: number): DnsSyncStateRecord | undefined {
+    const row = this.db
+      .query("SELECT provider_id, policy_revision, last_sync_at, status, error, applied_rules_json FROM dns_sync_state WHERE provider_id = ?")
+      .get(providerId) as { provider_id: number; policy_revision: number; last_sync_at: string | null; status: string; error: string | null; applied_rules_json: string | null } | null;
+    if (!row) return undefined;
+    let appliedRules: string[] = [];
+    try {
+      const parsed = row.applied_rules_json === null ? [] : (JSON.parse(row.applied_rules_json) as unknown);
+      if (Array.isArray(parsed)) appliedRules = parsed.filter((item): item is string => typeof item === "string");
+    } catch {
+      appliedRules = [];
+    }
+    return {
+      providerId: row.provider_id,
+      policyRevision: row.policy_revision,
+      lastSyncAt: row.last_sync_at,
+      status: row.status as DnsSyncStatus,
+      error: row.error,
+      appliedRules,
+    };
+  }
+
+  record(input: DnsSyncStateInput): void {
+    this.db
+      .query(
+        `INSERT INTO dns_sync_state (provider_id, policy_revision, last_sync_at, status, error, applied_rules_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider_id) DO UPDATE SET
+           policy_revision = excluded.policy_revision,
+           last_sync_at = excluded.last_sync_at,
+           status = excluded.status,
+           error = excluded.error,
+           applied_rules_json = excluded.applied_rules_json`,
+      )
+      .run(input.providerId, input.policyRevision, input.lastSyncAt, input.status, input.error, JSON.stringify(input.appliedRules));
   }
 }

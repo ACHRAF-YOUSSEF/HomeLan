@@ -24,6 +24,13 @@ export interface AppConfig {
    * never touched; this only prunes Homelan's mirror.
    */
   dnsQueryRetentionDays: number;
+  /**
+   * Interval (seconds) between automatic DNS policy reconciliations
+   * (HOMELAN_DNS_POLICY_SYNC_INTERVAL_SECONDS). The timer no-ops unless a
+   * DNS instance is configured AND write control is enabled; the manual
+   * sync endpoint is never gated.
+   */
+  dnsPolicySyncIntervalSeconds: number;
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -63,6 +70,7 @@ export function loadConfig(): AppConfig {
     engineUrl: process.env["HOMELAN_ENGINE_URL"]?.trim() || null,
     engineToken: process.env["HOMELAN_ENGINE_TOKEN"]?.trim() || null,
     dnsQueryRetentionDays: positiveInt(process.env["HOMELAN_DNS_QUERY_RETENTION_DAYS"], 30),
+    dnsPolicySyncIntervalSeconds: positiveInt(process.env["HOMELAN_DNS_POLICY_SYNC_INTERVAL_SECONDS"], 60),
   };
 }
 

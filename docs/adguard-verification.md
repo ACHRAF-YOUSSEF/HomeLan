@@ -96,6 +96,39 @@ a throwaway instance; nothing is inferred from documentation alone.
   `$client='<name>'` (single-quoted names verified; unquoted also works but
   quoting is safer). `$ctag=<tag>` rules verified for tag-scoped policies.
 
+### Enforcement semantics observed 2026-12-12 (drives commit Q's design)
+
+Verified with real `dig @127.0.0.1 -p 5553` queries against the running
+instance and a throwaway `homelan-test-device` client:
+
+- **Asynchronous application**: a `POST /control/filtering/set_rules` that
+  returns `200` does NOT mean the rule is enforced yet — a query issued
+  milliseconds later can still resolve (observed). Enforcement converged
+  within ~1s in every run. Any consumer must poll (filtering status /
+  `check_host`), not assume immediate effect. Commit Q's engine polls
+  `set_rules` with backoff and verifies per-device with `check_host`.
+- **Exceptions beat blocks regardless of order**: `@@||domain^` (whitelist)
+  listed AFTER `||domain^` (block) for the same client wins — the response
+  reason is `NotFilteredWhiteList` (never `NotFiltered`-only). So an allow
+  entry always cancels a block entry for the same device even if the block
+  is listed first: commit Q gives allow lists the same precedence across
+  profiles.
+- **`check_host` resolves clients by IP only**: the `client` parameter is
+  matched against client IDs/IPs, NOT names — a name (or hostname) yields
+  `NotFilteredNotFound`. Policy verification must pass the device's IP,
+  never its name.
+- Filtering-status reasons observed: `Filtered`, `NotFiltered`, `Denied`,
+  `NotFilteredWhiteList`, `NotFilteredNotFound`.
+- `PUT /control/filtering/status` `{"interval": N}` sets the auto-refresh
+  interval **in hours** (integer).
+- **Ownership guard rationale**: the user-rule slot (AdGuard's
+  `filters.rewrite`, written via `set_rules`) is a single shared list. An
+  operator's hand-written `||quoted-name-test.org^$client='...'` rule
+  survives alongside Homelan's generated rules only if Homelan refuses to
+  write when the slot holds rules it did not apply — commit Q refuses
+  (outcome `refused`) rather than clobbering, and self-heals when its own
+  rules are still in the slot.
+
 ## Clients
 
 - `GET /control/clients` →

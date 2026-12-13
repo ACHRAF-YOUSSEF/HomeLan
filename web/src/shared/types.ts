@@ -45,6 +45,12 @@ export type ConnectionStatus = "online" | "offline" | "never_seen";
 
 export interface DeviceRecord {
   /**
+   * The permanent UUID identity (devices.id). Set when the record comes from
+   * the database; observation-layer constructors (scan merges) do not have
+   * one and leave it undefined. Policy assignment targets reference this id.
+   */
+  id?: string | null;
+  /**
    * IPv4 address — the natural key the UI and API speak. Not the permanent
    * identity: since the Phase 2 identity model (commit J) the device's UUID
    * is permanent and this address is an observation that DHCP can move.
@@ -556,7 +562,11 @@ export interface DnsFilterListInfo {
 export interface DnsFilteringStatus {
   blocklists: DnsFilterListInfo[];
   allowlists: DnsFilterListInfo[];
-  /** Client-independent user rules (admission-list style, replaced wholesale). */
+  /**
+   * All user rules on the instance (admission-list style). Homelan's
+   * reconciliation owns this slot: it regenerates the full set — including
+   * `$client`-scoped policy rules — from its own database on every sync.
+   */
   userRules: string[];
   /** Filter auto-update interval **in hours** as configured on the instance. */
   interval: number;
@@ -588,6 +598,126 @@ export interface DnsCheckResult {
   serviceName: string | null;
   cname: string | null;
   ipAddrs: string[] | null;
+}
+
+// ---------------------------------------------------------------------------
+// DNS policies (Phase 3, commit Q) — SQLite authoritative, adapters enforce
+// ---------------------------------------------------------------------------
+
+/**
+ * Policy kinds (audit §12). Only `dns_profile` is enforced today; the other
+ * two are reserved by the audit's schema and the API rejects them with an
+ * explicit "not implemented" until their engines exist.
+ */
+export type PolicyKind = "dns_profile" | "schedule" | "restriction";
+
+/**
+ * A dns_profile spec: bare domains only. The engine normalizes each entry to
+ * AdGuard rule syntax (`||domain^` — matching the domain and all its
+ * subdomains) scoped to the assigned client; a domain in both lists is
+ * rejected at write time.
+ */
+export interface DnsProfileSpec {
+  blockDomains: string[];
+  allowDomains: string[];
+}
+
+export interface PolicyAssignmentInput {
+  targetType: "device" | "group";
+  targetId: string;
+  priority: number;
+  validFrom?: string | null;
+  validUntil?: string | null;
+}
+
+export interface PolicyAssignmentRecord {
+  policyId: string;
+  targetType: "device" | "group";
+  targetId: string;
+  priority: number;
+  validFrom: string | null;
+  validUntil: string | null;
+}
+
+export interface PolicyRecord {
+  id: string;
+  kind: PolicyKind;
+  name: string;
+  /** Parsed spec; only meaningful for `dns_profile` (the only writable kind). */
+  spec: DnsProfileSpec;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+  assignments: PolicyAssignmentRecord[];
+}
+
+export interface PolicyHistoryRecord {
+  id: number;
+  policyId: string;
+  action: "created" | "updated" | "deleted";
+  actor: string;
+  /** JSON {before?, after?} payload as stored. */
+  diff: unknown | null;
+  at: string;
+}
+
+export type DnsSyncStatus = "never" | "synced" | "failed" | "skipped";
+
+export interface DnsSyncStateRecord {
+  providerId: number;
+  /** Policy revision last *successfully* synced (monotonic counter). */
+  policyRevision: number;
+  lastSyncAt: string | null;
+  status: DnsSyncStatus;
+  error: string | null;
+  /**
+   * The exact user rules Homelan last sent to the instance — the ownership
+   * guard's reference: rules on the instance that are not in this set were
+   * written by someone else and are never clobbered.
+   */
+  appliedRules: string[];
+}
+
+export interface DnsPolicyVerificationFailure {
+  clientName: string;
+  clientIp: string;
+  domain: string;
+  expected: "blocked" | "allowed";
+  actualReason: string;
+}
+
+export interface DnsPolicySyncReport {
+  ok: boolean;
+  /**
+   * synced      — rules+clients written (or already matching) and verified;
+   * no_change   — instance already matches policy; nothing written;
+   * failed      — a write or verification failed (detail in error/verification);
+   * skipped     — no writes possible (write control disabled);
+   * refused     — the instance's user-rule slot holds foreign rules;
+   * unconfigured — no DNS provider configured (nothing to sync).
+   */
+  outcome: "synced" | "no_change" | "failed" | "skipped" | "refused" | "unconfigured";
+  /** True when rules or client registrations were actually written this run. */
+  changed: boolean;
+  revision: number;
+  rules: number;
+  clients: number;
+  devices: number;
+  /** Assignments whose device/group target no longer exists (skipped, reported). */
+  skippedTargets: string[];
+  verification: { checked: number; failures: DnsPolicyVerificationFailure[] } | null;
+  error: string | null;
+}
+
+/** One device's effective enforcement set as the engine computes it (preview). */
+export interface DnsPolicyPreviewEntry {
+  deviceId: string;
+  ip: string;
+  deviceName: string | null;
+  /** The client name the rules will be scoped to on the instance. */
+  clientName: string;
+  blockDomains: string[];
+  allowDomains: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +760,10 @@ export type ServerEvent =
   // DNS instance connection status; rides the same live-update channel so
   // the DNS view never shows a stale connected/credentials state.
   | { type: "dns_status"; payload: DnsStatus }
+  // A DNS policy or its assignments changed, or a sync ran — the payload is
+  // omitted: the views refetch (policies are small, and the report is in the
+  // sync response itself).
+  | { type: "dns_policies_changed" }
   | { type: "control"; payload: ControlEventPayload }
   | { type: "inventory_changed" }
   // An alert changed state (raised alerts also ride the scan report); the

@@ -12,7 +12,8 @@ import type { WatchManager } from "../../services/watch-manager";
 import type { AuthSession, AuthService } from "../auth";
 import type { WsHub } from "../ws-hub";
 import type { UserRole } from "../../shared/types";
-import type { AlertRepo, GroupRepo, ScanRepo, ServiceSeedRepo } from "../../db/repos";
+import type { AlertRepo, DnsSyncStateRepo, GroupRepo, PolicyRepo, ScanRepo, ServiceSeedRepo } from "../../db/repos";
+import type { DnsPolicyEngine } from "../../services/dns-policy";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
@@ -38,6 +39,12 @@ export interface AppContext {
     dnsManager: DnsManager;
     /** Query-log mirror ingestion + retention (commit P, migration 006). */
     dnsIngest: DnsQueryLogIngest;
+    /** The authoritative DNS policy store (commit Q, migration 007). */
+    dnsPolicies: PolicyRepo;
+    /** Per-instance reconciliation state for DNS policies. */
+    dnsSyncState: DnsSyncStateRepo;
+    /** Reconciles the policy store onto the DNS instance (timer + manual). */
+    dnsPolicyEngine: DnsPolicyEngine;
     control: ControlService;
     schedules: ScheduleStore;
 }

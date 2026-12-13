@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db/index";
 import { runMigrations } from "../src/db/migrations";
-import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, GroupRepo, IdentityRepo, ImportLedger, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, ImportLedger, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../src/db/repos";
 import type { DnsQueryInsert } from "../src/db/repos";
 import { importJsonState } from "../src/db/importer";
 import type { DeviceRecord, ScannedDevice } from "../src/shared/types";
@@ -55,16 +55,16 @@ describe("migrations", () => {
     test("a fresh database gets the full schema (Phases 1–3), recorded in the ledger", () => {
         const db = openDatabase(":memory:");
         const applied = runMigrations(db, MIGRATIONS_DIR);
-        expect(applied).toBe(6);
+        expect(applied).toBe(7);
 
         const ledger = db.query("SELECT version, name FROM schema_migrations").all() as Array<{ version: number; name: string }>;
-        expect(ledger).toHaveLength(6);
-        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(ledger).toHaveLength(7);
+        expect(ledger.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
         const tables = new Set(
             (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name),
         );
-        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts", "dns_providers", "dns_queries"]) {
+        for (const expected of ["schema_migrations", "users", "sessions", "devices", "device_groups", "device_group_members", "scans", "scan_devices", "audit_logs", "import_ledger", "system_settings", "device_identities", "device_events", "service_seeds", "alerts", "dns_providers", "dns_queries", "policies", "policy_assignments", "policy_history", "dns_sync_state"]) {
             expect(tables.has(expected)).toBe(true);
         }
 
@@ -130,7 +130,7 @@ describe("Categories & service seeds (commit L)", () => {
         db.query("INSERT INTO device_groups (id, name) VALUES ('g1', 'office')").run();
         db.query("INSERT INTO device_group_members (group_id, device_id, added_at) VALUES ('g1', 'dev-1', '2026-01-01T00:00:00.000Z')").run();
 
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(3); // 004 + 005 + 006 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(4); // 004 + 005 + 006 + 007 remain
 
         // The device row survived field-for-field...
         const row = db.query("SELECT * FROM devices WHERE ip = '10.0.0.5'").get() as Record<string, unknown> | null;
@@ -470,7 +470,7 @@ describe("IdentityRepo / DeviceEventRepo (commit J)", () => {
         db.query(
             "INSERT INTO devices (id, ip, hostname, mac, category, trusted, reachable, connection_status, internet_access) VALUES ('dev-1', '10.0.0.5', 'host-a', 'AA:BB:CC:DD:EE:FF', 'computer', 0, 1, 'online', 'unknown')",
         ).run();
-        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(4); // 003 + 004 + 005 + 006 remain
+        expect(runMigrations(db, MIGRATIONS_DIR)).toBe(5); // 003 + 004 + 005 + 006 + 007 remain
 
         const identities = new IdentityRepo(db).listForDevice("dev-1");
         expect(identities.map((i) => [i.kind, i.value])).toEqual([
@@ -845,5 +845,152 @@ describe("JSON importer", () => {
         expect(report.warnings.join(" ")).toContain("corrupt");
         // Ledger untouched → a repaired file will import on the next start.
         expect(new ImportLedger(db).get("inventory.json")).toBeNull();
+    });
+});
+// ---------------------------------------------------------------------------
+// DNS policies + sync state (commit Q, migration 007)
+// ---------------------------------------------------------------------------
+
+describe("PolicyRepo / DnsSyncStateRepo (commit Q)", () => {
+    function seeded(ip = "10.0.0.5"): { db: Database; policies: PolicyRepo; devices: DeviceRepo; groupId: string; deviceId: string } {
+        const db = freshDb();
+        const devices = new DeviceRepo(db);
+        devices.insert(device(ip));
+        const groupId = "group-1";
+        new GroupRepo(db).createGroup(groupId, "kids");
+        return { db, policies: new PolicyRepo(db), devices, groupId, deviceId: devices.idForIp(ip)! };
+    }
+
+    const spec = { blockDomains: ["ads.example.com"], allowDomains: ["safe.example.com"] };
+
+    test("create stores the policy, its assignments, history, and bumps the revision", () => {
+        const { policies, deviceId, groupId } = seeded();
+        expect(policies.currentRevision()).toBe(0);
+
+        const created = policies.create(
+            {
+                kind: "dns_profile",
+                name: "  Kids profile  ",
+                spec,
+                createdBy: "tester",
+                assignments: [
+                    { targetType: "device", targetId: deviceId, priority: 5 },
+                    { targetType: "group", targetId: groupId, priority: 1, validFrom: "2026-01-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z" },
+                ],
+            },
+            "tester",
+        );
+
+        expect(created.name).toBe("Kids profile"); // trimmed + capped
+        expect(created.spec).toEqual(spec);
+        expect(created.createdBy).toBe("tester");
+        expect(created.assignments).toHaveLength(2);
+        const deviceAssignment = created.assignments.find((a) => a.targetType === "device")!;
+        expect(deviceAssignment.priority).toBe(5);
+        expect(deviceAssignment.validFrom).toBeNull();
+
+        expect(policies.currentRevision()).toBe(1);
+        const history = policies.historyFor(created.id);
+        expect(history).toHaveLength(1);
+        expect(history[0].action).toBe("created");
+        expect(history[0].actor).toBe("tester");
+        expect((history[0].diff as { after: { name: string } }).after.name).toBe("Kids profile");
+    });
+
+    test("update replaces the assignment set wholesale and records a before/after diff", () => {
+        const { policies, deviceId } = seeded("10.0.0.6");
+        const created = policies.create({ kind: "dns_profile", name: "p", spec, createdBy: null, assignments: [{ targetType: "device", targetId: deviceId, priority: 0 }] }, "tester");
+
+        const updated = policies.update(created.id, { name: "renamed", assignments: [] }, "tester")!;
+        expect(updated.name).toBe("renamed");
+        expect(updated.spec).toEqual(spec); // untouched by an assignments-only patch
+        expect(updated.assignments).toHaveLength(0);
+        expect(policies.currentRevision()).toBe(2);
+
+        const history = policies.historyFor(created.id);
+        expect(history.map((h) => h.action)).toEqual(["updated", "created"]); // newest first
+        const diff = history[0].diff as { before: { assignments: unknown[] }; after: { assignments: unknown[] } };
+        expect(diff.before.assignments).toHaveLength(1);
+        expect(diff.after.assignments).toHaveLength(0);
+    });
+
+    test("delete cascades assignments but KEEPS the history trail", () => {
+        const { db, policies, deviceId } = seeded("10.0.0.7");
+        const created = policies.create({ kind: "dns_profile", name: "gone", spec, createdBy: null, assignments: [{ targetType: "device", targetId: deviceId, priority: 0 }] }, "tester");
+
+        expect(policies.remove(created.id, "tester")).toBe(true);
+        expect(policies.get(created.id)).toBeUndefined();
+        expect((db.query("SELECT count(*) AS n FROM policy_assignments").get() as { n: number }).n).toBe(0);
+        // The trail outlives the policy (no FK cascade on policy_history).
+        const history = policies.historyFor(created.id);
+        expect(history.map((h) => h.action)).toEqual(["deleted", "created"]);
+        expect(policies.currentRevision()).toBe(2);
+        expect(policies.remove(created.id, "tester")).toBe(false); // idempotent-ish: no second trail
+    });
+
+    test("unknown or duplicate assignment targets are rejected without a trace", () => {
+        const { db, policies, deviceId } = seeded();
+        const before = policies.currentRevision();
+
+        expect(() => policies.create({ kind: "dns_profile", name: "bad", spec, createdBy: null, assignments: [{ targetType: "device", targetId: "no-such-device", priority: 0 }] }, "tester")).toThrow(/not an existing device/);
+        expect(() => policies.create({ kind: "dns_profile", name: "bad", spec, createdBy: null, assignments: [{ targetType: "group", targetId: "no-such-group", priority: 0 }] }, "tester")).toThrow(/not an existing group/);
+        expect(() =>
+            policies.create(
+                {
+                    kind: "dns_profile",
+                    name: "bad",
+                    spec,
+                    createdBy: null,
+                    assignments: [
+                        { targetType: "device", targetId: deviceId, priority: 0 },
+                        { targetType: "device", targetId: deviceId, priority: 1 },
+                    ],
+                },
+                "tester",
+            ),
+        ).toThrow(/duplicate assignment/);
+
+        // Transactionality: nothing landed, the counter did not move.
+        expect(policies.list()).toHaveLength(0);
+        expect(policies.currentRevision()).toBe(before);
+    });
+
+    test("an empty policy name is rejected", () => {
+        const { policies } = seeded();
+        expect(() => policies.create({ kind: "dns_profile", name: "   ", spec, createdBy: null }, "tester")).toThrow(/name is required/);
+    });
+
+    test("dns_sync_state upserts the latest outcome and cascades with its provider", () => {
+        const db = freshDb();
+        const providers = new DnsProviderRepo(db);
+        const sync = new DnsSyncStateRepo(db);
+        const providerId = providers.upsert("adguard", "http://10.0.0.1:3000", '{"configured":true}', "2026-01-01T00:00:00.000Z");
+
+        expect(sync.get(providerId)).toBeUndefined();
+        sync.record({ providerId, policyRevision: 3, lastSyncAt: "2026-01-02T00:00:00.000Z", status: "synced", error: null, appliedRules: ["||a.com^$client='x'"] });
+        sync.record({ providerId, policyRevision: 4, lastSyncAt: "2026-01-03T00:00:00.000Z", status: "failed", error: "verification timed out", appliedRules: ["||a.com^$client='x'", "||b.com^$client='x'"] });
+
+        const state = sync.get(providerId)!;
+        expect(state.policyRevision).toBe(4);
+        expect(state.status).toBe("failed");
+        expect(state.error).toBe("verification timed out");
+        expect(state.appliedRules).toEqual(["||a.com^$client='x'", "||b.com^$client='x'"]);
+        expect((db.query("SELECT count(*) AS n FROM dns_sync_state").get() as { n: number }).n).toBe(1);
+
+        // The registry row is the anchor: removing the instance removes its state.
+        db.query("DELETE FROM dns_providers WHERE id = ?").run(providerId);
+        expect(sync.get(providerId)).toBeUndefined();
+    });
+
+    test("provider ensure() registers without clobbering the status cache", () => {
+        const db = freshDb();
+        const providers = new DnsProviderRepo(db);
+        const withStatus = providers.upsert("adguard", "http://10.0.0.1:3000", '{"reachable":true}', "2026-01-01T00:00:00.000Z");
+        expect(providers.ensure("adguard", "http://10.0.0.1:3000")).toBe(withStatus);
+        expect(providers.findByKindAndBaseUrl("adguard", "http://10.0.0.1:3000")!.status_json).toBe('{"reachable":true}');
+
+        const fresh = providers.ensure("adguard", "http://10.0.0.9:3000");
+        expect(fresh).not.toBe(withStatus);
+        expect(providers.findByKindAndBaseUrl("adguard", "http://10.0.0.9:3000")!.status_json).toBeNull();
     });
 });

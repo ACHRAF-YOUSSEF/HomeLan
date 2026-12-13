@@ -1,4 +1,4 @@
-import type { DnsConfig } from "../../shared/types";
+import type { DnsConfig, DnsProfileSpec, PolicyAssignmentInput } from "../../shared/types";
 import type { AppContext } from "./context";
 import { actorOf } from "./context";
 import { HttpError, badRequest, jsonResponse, parseBody } from "./http";
@@ -95,6 +95,197 @@ export async function handleDnsRewrites(ctx: AppContext): Promise<Response> {
 export async function handleDnsAccessList(ctx: AppContext): Promise<Response> {
     if (!ctx.dnsManager.configured) throw new HttpError(409, "conflict", "no DNS provider configured");
     return jsonResponse(await ctx.dnsManager.getAccessList());
+}
+
+// ---------------------------------------------------------------------------
+// DNS policies (commit Q): SQLite is authoritative; the engine reconciles
+// onto the DNS instance. Mutations never auto-sync — the timer converges,
+// and POST /api/dns/policies/sync triggers an immediate (ungated) run whose
+// report says honestly what happened.
+// ---------------------------------------------------------------------------
+
+/** GET /api/dns/policies — all policies + the revision counter + sync state. */
+export function handlePolicyList(ctx: AppContext): Response {
+    return jsonResponse({
+        policies: ctx.dnsPolicies.list(),
+        revision: ctx.dnsPolicies.currentRevision(),
+        syncState: ctx.dnsPolicyEngine.syncStateSnapshot(),
+    });
+}
+
+/** POST /api/dns/policies — create a dns_profile policy. */
+export async function handlePolicyCreate(request: Request, ctx: AppContext): Promise<Response> {
+    const body = await parseBody(request);
+    const kind = body.kind === undefined ? "dns_profile" : body.kind;
+    if (kind !== "dns_profile") {
+        // schedule/restriction are reserved by the audit's schema (§12) but
+        // have no engine yet — an explicit 501, never a silent no-op.
+        throw new HttpError(501, "unsupported_operation", `policy kind '${String(kind)}' is not enforced yet; only 'dns_profile' is`);
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) badRequest("name is required");
+    const spec = validatedSpec(body.spec);
+    const assignments = validatedAssignments(body.assignments);
+    const actor = actorOf(ctx);
+
+    const policy = repoCall(() => ctx.dnsPolicies.create({ kind: "dns_profile", name, spec, createdBy: actor, assignments }, actor));
+    const entry = ctx.audit.append({
+        actor,
+        action: "dns_policy_create",
+        detail: `name='${name}' blocks=${spec.blockDomains.length} allows=${spec.allowDomains.length} assignments=${assignments.length}`,
+        result: "ok",
+    });
+    ctx.hub.broadcast("audit", entry);
+    ctx.hub.broadcast("dns_policies_changed", undefined);
+    return jsonResponse(policy, 201);
+}
+
+/** GET /api/dns/policies/:id — one policy with its assignments. */
+export function handlePolicyGet(id: string, ctx: AppContext): Response {
+    const policy = ctx.dnsPolicies.get(id);
+    if (!policy) throw new HttpError(404, "not_found", "policy not found");
+    return jsonResponse(policy);
+}
+
+/** PUT /api/dns/policies/:id — partial update (name / spec / assignments). */
+export async function handlePolicyUpdate(id: string, request: Request, ctx: AppContext): Promise<Response> {
+    const body = await parseBody(request);
+    if (body.kind !== undefined) badRequest("kind is immutable — policies are dns_profile-only until their engines exist");
+
+    const patch: { name?: string; spec?: DnsProfileSpec; assignments?: PolicyAssignmentInput[] } = {};
+    if (body.name !== undefined) {
+        if (typeof body.name !== "string") badRequest("name must be a string");
+        patch.name = body.name;
+    }
+    if (body.spec !== undefined) patch.spec = validatedSpec(body.spec);
+    if (body.assignments !== undefined) patch.assignments = validatedAssignments(body.assignments);
+
+    const actor = actorOf(ctx);
+    const policy = repoCall(() => ctx.dnsPolicies.update(id, patch, actor));
+    if (!policy) throw new HttpError(404, "not_found", "policy not found");
+
+    const entry = ctx.audit.append({
+        actor,
+        action: "dns_policy_update",
+        detail: `policy=${id} fields=${Object.keys(patch).join(",") || "(none)"}`,
+        result: "ok",
+    });
+    ctx.hub.broadcast("audit", entry);
+    ctx.hub.broadcast("dns_policies_changed", undefined);
+    return jsonResponse(policy);
+}
+
+/** DELETE /api/dns/policies/:id — remove a policy (history outlives it). */
+export function handlePolicyDelete(id: string, ctx: AppContext): Response {
+    const actor = actorOf(ctx);
+    const removed = repoCall(() => ctx.dnsPolicies.remove(id, actor));
+    if (!removed) throw new HttpError(404, "not_found", "policy not found");
+
+    const entry = ctx.audit.append({ actor, action: "dns_policy_delete", detail: `policy=${id}`, result: "ok" });
+    ctx.hub.broadcast("audit", entry);
+    ctx.hub.broadcast("dns_policies_changed", undefined);
+    return jsonResponse({ removed: true });
+}
+
+/** GET /api/dns/policies/:id/history — the policy's change trail. */
+export function handlePolicyHistory(id: string, ctx: AppContext): Response {
+    const history = ctx.dnsPolicies.historyFor(id);
+    if (history.length === 0 && !ctx.dnsPolicies.get(id)) throw new HttpError(404, "not_found", "policy not found");
+    return jsonResponse({ history });
+}
+
+/** GET /api/dns/policies/preview — effective per-device sets (DB only). */
+export function handlePolicyPreview(ctx: AppContext): Response {
+    return jsonResponse({ preview: ctx.dnsPolicyEngine.preview() });
+}
+
+/** POST /api/dns/policies/sync — immediate reconciliation; never gated. */
+export async function handlePolicySync(ctx: AppContext): Promise<Response> {
+    const report = await ctx.dnsPolicyEngine.reconcile();
+    const entry = ctx.audit.append({
+        actor: actorOf(ctx),
+        action: "dns_policy_sync",
+        detail: `outcome=${report.outcome} changed=${report.changed} revision=${report.revision} rules=${report.rules} clients=${report.clients}${report.error !== null ? ` error=${report.error}` : ""}`,
+        result: report.ok ? "ok" : "error",
+    });
+    ctx.hub.broadcast("audit", entry);
+    ctx.hub.broadcast("dns_policies_changed", undefined);
+    return jsonResponse(report);
+}
+
+// ---------------------------------------------------------------------------
+// Policy input validation (house style: manual, explicit, never silent)
+// ---------------------------------------------------------------------------
+
+const MAX_DOMAINS_PER_LIST = 100;
+const MAX_ASSIGNMENTS = 64;
+/**
+ * Bare domains only (commit Q): the engine generates the AdGuard rule
+ * syntax itself, so full syntax (`||`, `@@`, `^`, `$client=`) is rejected
+ * here rather than half-understood.
+ */
+const BARE_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** Maps repository rejections (unknown targets, duplicates) onto 400s. */
+function repoCall<T>(fn: () => T): T {
+    try {
+        return fn();
+    } catch (error) {
+        if (error instanceof HttpError) throw error;
+        badRequest(error instanceof Error ? error.message : String(error));
+    }
+}
+
+function validatedDomain(value: unknown, field: string): string {
+    if (typeof value !== "string") badRequest(`${field} entries must be strings`);
+    const domain = value.trim().toLowerCase();
+    if (domain.length === 0 || domain.length > 253 || !BARE_DOMAIN_RE.test(domain)) {
+        badRequest(`${field}: '${String(value).slice(0, 64)}' is not a bare domain (no AdGuard rule syntax)`);
+    }
+    return domain;
+}
+
+function dedupeDomains(values: unknown[], field: string): string[] {
+    if (values.length > MAX_DOMAINS_PER_LIST) badRequest(`${field} is limited to ${MAX_DOMAINS_PER_LIST} domains per policy`);
+    return [...new Set(values.map((value) => validatedDomain(value, field)))];
+}
+
+function validatedSpec(value: unknown): DnsProfileSpec {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) badRequest("spec must be an object with blockDomains and allowDomains");
+    const { blockDomains, allowDomains } = value as Record<string, unknown>;
+    if (!Array.isArray(blockDomains) || !Array.isArray(allowDomains)) badRequest("spec requires blockDomains and allowDomains arrays");
+    const block = dedupeDomains(blockDomains, "blockDomains");
+    const allow = dedupeDomains(allowDomains, "allowDomains");
+    const overlap = block.filter((domain) => allow.includes(domain));
+    if (overlap.length > 0) badRequest(`a domain cannot appear in both lists: ${overlap.join(", ")}`);
+    return { blockDomains: block, allowDomains: allow };
+}
+
+function validatedTimestamp(value: unknown, field: string): string | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== "string" || Number.isNaN(Date.parse(value))) badRequest(`${field} must be an ISO timestamp or null`);
+    return value;
+}
+
+function validatedAssignments(value: unknown): PolicyAssignmentInput[] {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) badRequest("assignments must be an array");
+    if (value.length > MAX_ASSIGNMENTS) badRequest(`a policy takes at most ${MAX_ASSIGNMENTS} assignments`);
+    return value.map((entry) => {
+        if (typeof entry !== "object" || entry === null) badRequest("each assignment must be an object");
+        const { targetType, targetId, priority, validFrom, validUntil } = entry as Record<string, unknown>;
+        if (targetType !== "device" && targetType !== "group") badRequest("assignment targetType must be 'device' or 'group'");
+        if (typeof targetId !== "string" || targetId.trim() === "") badRequest("assignment targetId is required");
+        const rawPriority = priority === undefined ? 0 : priority;
+        if (typeof rawPriority !== "number" || !Number.isFinite(rawPriority)) badRequest("assignment priority must be a number");
+        return {
+            targetType,
+            targetId: targetId.trim(),
+            priority: Math.trunc(rawPriority),
+            validFrom: validatedTimestamp(validFrom, "validFrom"),
+            validUntil: validatedTimestamp(validUntil, "validUntil"),
+        };
+    });
 }
 
 // ---------------------------------------------------------------------------

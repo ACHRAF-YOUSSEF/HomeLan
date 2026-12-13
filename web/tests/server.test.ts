@@ -227,6 +227,72 @@ describe("HTTP surface", () => {
         expect(del.status).toBe(200);
     });
 
+    test("dns policies round-trip through SQLite with honest reports", async () => {
+        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+        // Fresh state: no policies, revision 0, no sync state (no instance yet).
+        const list = await (await fetch(`${base}/api/dns/policies`, { headers })).json() as {
+            policies: unknown[]; revision: number; syncState: unknown;
+        };
+        expect(list.policies).toEqual([]);
+        expect(list.revision).toBe(0);
+        expect(list.syncState).toBeNull();
+
+        // Reserved policy kinds are an explicit 501, never a silent no-op.
+        const schedule = await fetch(`${base}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ kind: "schedule", name: "bedtime" }) });
+        expect(schedule.status).toBe(501);
+
+        // Full AdGuard rule syntax is rejected — bare domains only.
+        const syntax = await fetch(`${base}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "bad", spec: { blockDomains: ["||ads.com^"], allowDomains: [] } }) });
+        expect(syntax.status).toBe(400);
+
+        // A domain in both lists is a contradiction, rejected.
+        const overlap = await fetch(`${base}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "contradiction", spec: { blockDomains: ["ads.com"], allowDomains: ["ads.com"] } }) });
+        expect(overlap.status).toBe(400);
+
+        // Valid creation lowercases + dedupes domains and bumps the revision.
+        const create = await fetch(`${base}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Kids block", spec: { blockDomains: ["ADS.example.com", "ads.example.com"], allowDomains: ["safe.ads.example.com"] } }) });
+        expect(create.status).toBe(201);
+        const policy = await create.json() as { id: string; kind: string; spec: { blockDomains: string[]; allowDomains: string[] } };
+        expect(policy.kind).toBe("dns_profile");
+        expect(policy.spec.blockDomains).toEqual(["ads.example.com"]);
+        expect(policy.spec.allowDomains).toEqual(["safe.ads.example.com"]);
+
+        const afterCreate = await (await fetch(`${base}/api/dns/policies`, { headers })).json() as { policies: unknown[]; revision: number };
+        expect(afterCreate.policies).toHaveLength(1);
+        expect(afterCreate.revision).toBe(1);
+
+        // Kind is immutable; a partial rename still bumps the revision.
+        const kindChange = await fetch(`${base}/api/dns/policies/${policy.id}`, { method: "PUT", headers, body: JSON.stringify({ kind: "restriction" }) });
+        expect(kindChange.status).toBe(400);
+        const rename = await fetch(`${base}/api/dns/policies/${policy.id}`, { method: "PUT", headers, body: JSON.stringify({ name: "Kids block v2" }) });
+        expect(rename.status).toBe(200);
+        const afterRename = await (await fetch(`${base}/api/dns/policies`, { headers })).json() as { revision: number };
+        expect(afterRename.revision).toBe(2);
+
+        // Preview is DB-only: no assignments yet, so no per-device sets.
+        const preview = await (await fetch(`${base}/api/dns/policies/preview`, { headers })).json() as { preview: unknown[] };
+        expect(preview.preview).toEqual([]);
+
+        // Sync without a DNS instance is an honest "unconfigured" report —
+        // no probing, no simulation, no fake success. ok:false because the
+        // instance did not converge; the outcome + error explain why.
+        const sync = await (await fetch(`${base}/api/dns/policies/sync`, { method: "POST", headers, body: "{}" })).json() as { outcome: string; ok: boolean; error: string | null };
+        expect(sync.outcome).toBe("unconfigured");
+        expect(sync.ok).toBe(false);
+        expect(sync.error).toBe("no DNS provider is configured");
+
+        // Delete, then 404 — but the history trail survives (policy_history
+        // deliberately carries no FK so history outlives a deleted policy).
+        const del = await fetch(`${base}/api/dns/policies/${policy.id}`, { method: "DELETE", headers });
+        expect(del.status).toBe(200);
+        const gone = await fetch(`${base}/api/dns/policies/${policy.id}`, { headers });
+        expect(gone.status).toBe(404);
+        const history = await (await fetch(`${base}/api/dns/policies/${policy.id}/history`, { headers })).json() as { history: Array<{ action: string }> };
+        expect(history.history.length).toBeGreaterThanOrEqual(2);
+        expect(history.history.map((entry) => entry.action)).toContain("deleted");
+    });
+
     test("a non-JSON body is a clean 400, not a crash", async () => {
         const response = await fetch(`${base}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{not json" });
         expect(response.status).toBe(400);
@@ -324,6 +390,10 @@ describe("RBAC", () => {
 
         const block = await fetch(`${rbacBase}/api/control/block`, { method: "POST", headers, body: JSON.stringify({ ip: "10.0.0.99", confirm: true }) });
         expect(block.status).toBe(403);
+
+        // DNS policies are operational writes: viewer is out.
+        const policyWrite = await fetch(`${rbacBase}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Nope", spec: { blockDomains: [], allowDomains: [] } }) });
+        expect(policyWrite.status).toBe(403);
     });
 
     test("operator may run operational writes but not configure the router", async () => {
@@ -336,6 +406,13 @@ describe("RBAC", () => {
         // Clean up so the suite stays tidy.
         const del = await fetch(`${rbacBase}/api/groups/${group.id}`, { method: "DELETE", headers });
         expect(del.status).toBe(200);
+
+        // DNS policies are operator-level (like groups), unlike DNS config.
+        const policy = await fetch(`${rbacBase}/api/dns/policies`, { method: "POST", headers, body: JSON.stringify({ name: "Ops policy", spec: { blockDomains: ["ads.example.com"], allowDomains: [] } }) });
+        expect(policy.status).toBe(201);
+        const policyBody = await policy.json() as { id: string };
+        const policyDel = await fetch(`${rbacBase}/api/dns/policies/${policyBody.id}`, { method: "DELETE", headers });
+        expect(policyDel.status).toBe(200);
 
         const save = await fetch(`${rbacBase}/api/router`, { method: "PUT", headers, body: JSON.stringify({ provider: "openwrt", baseUrl: "http://127.0.0.1:39998", username: "root", enableFirewallControl: false }) });
         expect(save.status).toBe(403);

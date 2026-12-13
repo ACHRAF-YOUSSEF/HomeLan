@@ -7,13 +7,14 @@ import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
 import { importJsonState } from "../db/importer";
-import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, GroupRepo, IdentityRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
+import { AlertRepo, AuditRepo, DeviceEventRepo, DeviceRepo, DnsProviderRepo, DnsQueryRepo, DnsSyncStateRepo, GroupRepo, IdentityRepo, PolicyRepo, ScanRepo, ServiceSeedRepo, SessionRepo, UserRepo } from "../db/repos";
 import { DeviceStore } from "../services/device-store";
 import { EngineClient } from "../services/engine-client";
 import { WatchManager } from "../services/watch-manager";
 import { RouterManager } from "../services/router-manager";
 import { DnsManager } from "../services/dns-manager";
 import { DnsQueryLogIngest } from "../services/dns-query-log";
+import { DnsPolicyEngine } from "../services/dns-policy";
 import { ControlService } from "../services/control-service";
 import { ScheduleStore } from "../services/scheduler";
 import type { ScheduledAction, UserRole } from "../shared/types";
@@ -87,10 +88,21 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const dnsManager = new DnsManager(join(config.dataDir, "dns.json"), (status) => hub.broadcast("dns_status", status));
     // Query-log mirror: pulls from the DNS instance on a timer into SQLite
     // (ingestion only — never the policy store), with its own retention.
+    const dnsProviders = new DnsProviderRepo(db);
     const dnsIngest = new DnsQueryLogIngest(
         dnsManager,
-        { queries: new DnsQueryRepo(db), providers: new DnsProviderRepo(db), devices: deviceRepo },
+        { queries: new DnsQueryRepo(db), providers: dnsProviders, devices: deviceRepo },
         { retentionDays: config.dnsQueryRetentionDays },
+    );
+    // Policy reconciliation (commit Q): SQLite is authoritative; the engine
+    // is the only writer of the instance's user-rule slot, behind an
+    // ownership guard. The timer no-ops unless configured + write control.
+    const dnsPolicies = new PolicyRepo(db);
+    const dnsSyncState = new DnsSyncStateRepo(db);
+    const dnsPolicyEngine = new DnsPolicyEngine(
+        dnsManager,
+        { policies: dnsPolicies, syncState: dnsSyncState, providers: dnsProviders, devices: deviceRepo, groups },
+        { reconcileIntervalMs: config.dnsPolicySyncIntervalSeconds * 1000 },
     );
 
     // Schedule executor is injected after ControlService because the two are
@@ -112,7 +124,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, control, schedules },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsPolicies, dnsSyncState, dnsPolicyEngine, control, schedules },
         bootstrapped,
     };
 }
@@ -143,6 +155,9 @@ function minRoleFor(method: string, segments: string[]): UserRole {
     if (resource === "devices" && method === "PATCH") return "operator";
     if (resource === "alerts" && method === "POST") return "operator"; // dismissing is an operational act
     if (resource === "groups" || resource === "control" || resource === "schedules") return "operator";
+    // DNS policies are operational writes (like groups); the DNS config
+    // itself (credentials) stays admin-only below.
+    if (resource === "dns" && segments[2] === "policies") return "operator";
     return "admin"; // router configuration & credentials, future user management
 }
 
@@ -238,6 +253,17 @@ async function apiRoute(request: Request, ctx: AppContext): Promise<Response> {
             if (method === "GET" && sub === "filtering") return dns.handleDnsFiltering(scoped);
             if (method === "GET" && sub === "rewrites") return dns.handleDnsRewrites(scoped);
             if (method === "GET" && sub === "access-list") return dns.handleDnsAccessList(scoped);
+            if (sub === "policies") {
+                const action = segments[3];
+                if (!action && method === "GET") return dns.handlePolicyList(scoped);
+                if (!action && method === "POST") return dns.handlePolicyCreate(request, scoped);
+                if (action === "sync" && method === "POST") return dns.handlePolicySync(scoped);
+                if (action === "preview" && method === "GET") return dns.handlePolicyPreview(scoped);
+                if (action && segments[4] === "history" && method === "GET") return dns.handlePolicyHistory(action, scoped);
+                if (action && !segments[4] && method === "GET") return dns.handlePolicyGet(action, scoped);
+                if (action && !segments[4] && method === "PUT") return dns.handlePolicyUpdate(action, request, scoped);
+                if (action && !segments[4] && method === "DELETE") return dns.handlePolicyDelete(action, scoped);
+            }
             break;
         }
         case "control": {
@@ -358,8 +384,15 @@ ctx.watch.attach();
 // configured (one may be configured later at runtime) and retries honestly
 // while one is unreachable.
 ctx.dnsIngest.start();
+// Policy reconcile timer: no-ops while no DNS instance is configured or write
+// control is off; the manual sync endpoint is never gated.
+ctx.dnsPolicyEngine.start();
 if (ctx.dnsManager.configured) {
     console.log(`[portwatch] DNS query-log mirror active (retention ${ctx.config.dnsQueryRetentionDays} day(s))`);
+    console.log(
+        `[portwatch] DNS policy reconcile every ${ctx.config.dnsPolicySyncIntervalSeconds}s ` +
+            `(write control ${ctx.dnsManager.safeConfig()?.enableWriteControl ? "enabled" : "DISABLED — sync will report skipped"})`,
+    );
 }
 if (bootstrapped) {
     if (ctx.config.adminPasswordGenerated) {
@@ -377,6 +410,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         // outlive the dashboard (the old CLI process did not).
         ctx.watch.detach();
         ctx.dnsIngest.stop(); // the mirror loop is dashboard-local
+        ctx.dnsPolicyEngine.stop(); // likewise the reconcile timer
         ctx.hub.stop(); // close live sockets with a proper 1001 first
         server.stop(true);
         process.exit(0);
