@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en" data-desktop>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws://127.0.0.1:*; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Homelan</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/main.css">
+  <link rel="stylesheet" href="/desktop.css">
+</head>
+<body>
+  <template id="desktop-login">
+    <main class="welcome">
+      <div class="welcome-panel">
+        <section class="identity">
+          <div class="wordmark"><img src="/icon.svg" width="46" height="46" alt="">Homelan</div>
+          <svg class="diagram" viewBox="0 0 420 380" fill="none" aria-hidden="true">
+            <defs>
+              <radialGradient id="glow"><stop stop-color="#32e5cd" stop-opacity=".3"/><stop offset="1" stop-color="#32e5cd" stop-opacity="0"/></radialGradient>
+              <g id="node" fill="#153342" stroke="#397481"><rect x="-28" y="-28" width="56" height="56" rx="16"/></g>
+            </defs>
+            <circle cx="210" cy="190" r="156" fill="url(#glow)"/>
+            <g stroke="#56838c" stroke-opacity=".4">
+              <circle cx="210" cy="190" r="78"/>
+              <circle cx="210" cy="190" r="128" stroke-dasharray="3 6"/>
+              <circle cx="210" cy="190" r="173" stroke-opacity=".19"/>
+            </g>
+            <g stroke="#62decb" stroke-width="1.5">
+              <path d="M210 190H149L89 130M210 190V103L249 64M210 190H282L338 134M210 190V262L264 316M210 190H140L79 251" opacity=".62"/>
+              <g fill="#8bffee"><circle cx="149" cy="190" r="3"/><circle cx="210" cy="103" r="3"/><circle cx="282" cy="190" r="3"/><circle cx="210" cy="262" r="3"/><circle cx="140" cy="190" r="3"/></g>
+            </g>
+            <g stroke="#baeae9" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+              <g transform="translate(89 130)"><use href="#node"/><rect x="-13" y="-11" width="26" height="17" rx="2"/><path d="M0 6V11M-6 11H6"/></g>
+              <g transform="translate(249 64)"><use href="#node"/><rect x="-7" y="-13" width="14" height="26" rx="3"/><path d="M-1 9H1"/></g>
+              <g transform="translate(338 134)"><use href="#node"/><rect x="-13" y="-11" width="26" height="9" rx="2"/><rect x="-13" y="2" width="26" height="9" rx="2"/><path d="M-8 -6H-7M-8 6H-7"/></g>
+              <g transform="translate(264 316)"><use href="#node"/><path d="M-13 -5Q0 -16 13 -5M-9 0Q0 -8 9 0M-5 5Q0 1 5 5"/><circle cy="10" r="1"/></g>
+              <g transform="translate(79 251)"><use href="#node"/><path d="M-11 5V-9H11V5M-15 6H15L12 10H-12Z"/></g>
+            </g>
+            <circle cx="210" cy="190" r="51" stroke="#5dddc5" stroke-opacity=".55" fill="#145056"/>
+            <circle cx="210" cy="190" r="41" fill="#89f3dc"/>
+            <path d="M189 187L210 170 231 187M194 190V207H226V190M210 207V195" stroke="#0d3841" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="210" cy="190" r="5" stroke="#0d3841" stroke-width="3.8"/>
+          </svg>
+          <span class="local-status"><i></i> Local engine online</span>
+        </section>
+        <form data-act="login-form" class="credentials">
+          <h1 data-setup>Set up Homelan</h1>
+          <h1 data-returning>Welcome back</h1>
+          <p data-setup>Create an admin password for the network dashboard on this computer.</p>
+          <p data-returning>Sign in to your local network dashboard.</p>
+          <label for="password">Admin password</label>
+          <div class="password-entry">
+            <input id="password" type="password" required maxlength="256" autofocus>
+            <button data-show type="button" aria-label="Show password" aria-pressed="false">Show</button>
+          </div>
+          <small data-setup>Use at least 10 characters.</small>
+          <div data-setup>
+            <label for="confirm">Confirm password</label>
+            <input id="confirm" type="password" autocomplete="new-password" required maxlength="256">
+          </div>
+          <div role="alert"></div>
+          <button class="continue" type="submit">
+            <span data-setup>Create account</span><span data-returning>Sign in</span>
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 10h14m-6-6 6 6-6 6"/></svg>
+          </button>
+        </form>
+      </div>
+    </main>
+  </template>
+  <div id="root"></div>
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+html[data-desktop] {
+  --bg: #0c1420; --bg-raised: #131f2e; --bg-hover: #203346; --border: #27384b;
+  --accent: #70e5d1; --accent-soft: #123d40; --text: #eef5fb;
+  --text-dim: #acbdd1; --text-faint: #96acc4;
+}
+[data-desktop] .sidebar { background: #0d1927; }
+[data-desktop] .brand { padding-block: 8px 20px; }
+[data-desktop] .nav-item { border-radius: 8px; }
+.welcome {
+  min-height: 100vh; display: grid; place-items: center; padding: 40px;
+  background: radial-gradient(ellipse at 23% 25%, #142b37, transparent 57%), #0b131f;
+}
+.welcome-panel {
+  width: min(960px, 100%); min-height: 540px; display: grid; grid-template-columns: 46% 54%;
+  border: 1px solid #2a3b4b; border-radius: 22px; overflow: hidden;
+  box-shadow: 0 24px 90px #03091666; background: #121e2c;
+}
+.identity {
+  display: flex; flex-direction: column; justify-content: space-between;
+  background: radial-gradient(#75ccc81c .9px, transparent 1px) center/18px 18px, linear-gradient(145deg, #123341, #0e202f);
+  padding: 32px 0 38px; border-right: 1px solid #2b414e;
+}
+.wordmark { display: flex; gap: 11px; align-items: center; font-size: 24px; font-weight: 700; letter-spacing: -1px; padding-left: 34px; }
+.diagram { display: block; width: 100%; max-height: 385px; }
+.local-status { color: #b1d5d3; font-size: 13px; display: flex; gap: 10px; align-items: center; justify-content: center; }
+.local-status i { width: 7px; height: 7px; background: var(--accent); border-radius: 50%; box-shadow: 0 0 0 4px #63edd51c; }
+.credentials { width: 100%; align-self: center; padding: 44px clamp(36px,5vw,76px); }
+.credentials h1 { margin: 0; font-size: 32px; line-height: 1.2; letter-spacing: -1.3px; }
+.credentials p { color: var(--text-dim); font-size: 15px; margin: 12px 0 32px; line-height: 1.6; }
+.credentials label { font-weight: 500; display: block; margin: 22px 0 8px; font-size: 14px; }
+.credentials input { display: block; width: 100%; height: 46px; padding: 0 14px; border: 1px solid #395066; border-radius: 9px; background: #0c1723; color: var(--text); font: inherit; }
+.credentials input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px #70e5d11f; }
+.password-entry { position: relative; }
+.password-entry input { padding-right: 68px; }
+.password-entry button { position: absolute; right: 6px; top: 5px; height: 36px; padding: 0 9px; font-weight: 600; background: transparent; color: var(--accent); border: 0; cursor: pointer; }
+.credentials small { display: block; margin-top: 8px; font-size: 12px; color: var(--text-faint); }
+.credentials [hidden] { display:none; }
+.credentials [role=alert] { color: #fca5a5; margin-top: 10px; min-height: 20px; font-size: 13px; }
+.continue { width: 100%; color: #09282c; background: var(--accent); cursor: pointer; border: none; display: flex; justify-content: center; align-items: center; gap: 10px; min-height: 46px; border-radius: 9px; font: 650 15px system-ui; }
+.continue:hover { background: #99f4e1; }
+.continue:disabled { opacity: .65; cursor: wait; }
+@media (max-width: 840px), (max-height: 650px) {
+  .welcome { padding: 16px; }
+  .credentials { padding: 30px; }
+  .welcome-panel { min-height: 490px; }
+}

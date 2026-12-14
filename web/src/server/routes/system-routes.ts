@@ -16,6 +16,21 @@ export async function handleLogin(request: Request, ctx: AppContext): Promise<Re
     const body = await parseBody(request);
     const password = requireString(body, "password");
     const username = body.username === undefined ? "admin" : requireString(body, "username");
+    if (ctx.desktopSetup?.key) {
+        const setup = ctx.desktopSetup;
+        if (username !== "admin" || request.headers.get("X-Homelan-Setup") !== setup.key) {
+            throw new HttpError(403, "forbidden", "Finish setup in the desktop app.");
+        }
+        if (password.trim().length < 10) throw new HttpError(400, "bad_request", "Use at least 10 characters.");
+        const key = setup.key;
+        setup.key = ""; // consume before awaiting the hash
+        try {
+            await ctx.auth.bootstrapAdmin(password, "desktop");
+        } catch (error) {
+            setup.key = key;
+            throw error;
+        }
+    }
     const session = await ctx.auth.login(ctx.peer ?? "unknown", username, password);
     if (!session) {
         throw new HttpError(401, "unauthorized", "invalid credentials (or too many attempts; wait and retry)");

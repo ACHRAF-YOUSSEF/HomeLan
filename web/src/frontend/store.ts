@@ -47,10 +47,11 @@ export interface AppState {
 type Listener = (event?: { type: string }) => void;
 
 const TOKEN_KEY = "portwatch.token";
+const sessionStore = document.documentElement.hasAttribute("data-desktop") ? sessionStorage : localStorage;
 
 class Store {
     readonly state: AppState = {
-        token: localStorage.getItem(TOKEN_KEY),
+        token: sessionStore.getItem(TOKEN_KEY),
         devices: [], groups: [], info: null, watch: null, router: null, audit: [], schedules: [], history: [],
         services: [],
         alerts: [],
@@ -91,8 +92,9 @@ class Store {
 
     // ------------------------------------------------------------------ http
 
-    async request<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    async request<T>(path: string, init: { method?: string; body?: unknown; setupKey?: string } = {}): Promise<T> {
         const headers: Record<string, string> = {};
+        if (init.setupKey) headers["X-Homelan-Setup"] = init.setupKey;
         if (init.body !== undefined) headers["Content-Type"] = "application/json";
         if (this.state.token) headers.Authorization = `Bearer ${this.state.token}`;
 
@@ -128,16 +130,16 @@ class Store {
 
     // ------------------------------------------------------------------ auth
 
-    async login(password: string): Promise<void> {
-        const session = await this.request<{ token: string }>("/api/v1/login", { method: "POST", body: { password } });
+    async login(password: string, setupKey?: string): Promise<void> {
+        const session = await this.request<{ token: string }>("/api/v1/login", { method: "POST", body: { password }, setupKey });
         this.state.token = session.token;
-        localStorage.setItem(TOKEN_KEY, session.token);
+        sessionStore.setItem(TOKEN_KEY, session.token);
         this.bootstrapped = false; // fresh session → full load below
     }
 
     clearSession(): void {
         this.state.token = null;
-        localStorage.removeItem(TOKEN_KEY);
+        sessionStore.removeItem(TOKEN_KEY);
         if (this.wsTimer) {
             clearTimeout(this.wsTimer);
             this.wsTimer = null;

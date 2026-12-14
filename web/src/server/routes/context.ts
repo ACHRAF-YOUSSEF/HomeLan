@@ -36,6 +36,8 @@ export interface AppContext {
     audit: AuditSink;
     hub: WsHub;
     auth: AuthService;
+    /** Single-use proof held by the local desktop window on a fresh install. */
+    desktopSetup?: { key: string };
     /** The authenticated caller for this request; null on public routes. */
     session: AuthSession | null;
     watch: WatchManager;

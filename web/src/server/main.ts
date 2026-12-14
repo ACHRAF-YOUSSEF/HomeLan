@@ -40,6 +40,11 @@ import * as office from "./routes/office-routes";
 import * as zkteco from "./routes/zkteco-routes";
 import { v1Dispatch } from "./routes/v1";
 
+// The desktop parent supplies a fresh random proof, independent of the
+// engine credential. Only the first launch needs it in the webview.
+const desktopKey = process.env.HOMELAN_DESKTOP_KEY;
+if (desktopKey && !/^[0-9a-f]{64}$/.test(desktopKey)) throw new Error("Invalid desktop launch configuration");
+
 /**
  * Opens the authoritative SQLite store, applies pending migrations, and folds
  * in any legacy JSON state (audit.jsonl, inventory.json) exactly once. The
@@ -85,18 +90,18 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const hub = new WsHub();
     const audit = new AuditRepo(db);
 
-    // Auth is database-backed: argon2id user hashes, persistent hashed
-    // sessions. PORTWATCH_ADMIN_PASSWORD only seeds the very first boot;
-    // afterwards the users table is authoritative and the env var is ignored.
+    // Desktop setup asks for a password in the first window. Web deployment
+    // seeds it here. Both use the same users and hashed session records.
     const users = new UserRepo(db);
     const auth = new AuthService(users, new SessionRepo(db), audit);
-    if (config.adminPasswordGenerated && users.count() === 0) {
+    if (!desktopKey && config.adminPasswordGenerated && users.count() === 0) {
         // Fail before creating an inaccessible account if handoff is impossible.
         writeFileSync(join(config.dataDir, "initial-admin-password"), config.adminPassword + "\n", {
             mode: 0o600, flag: "wx",
         });
     }
-    const bootstrapped = await auth.bootstrapAdmin(config.adminPassword, config.adminPasswordGenerated);
+    const desktopSetup = desktopKey && users.count() === 0 ? { key: desktopKey } : undefined;
+    const bootstrapped = !desktopKey && await auth.bootstrapAdmin(config.adminPassword, config.adminPasswordGenerated);
     config.adminPassword = "";
 
     const watch = new WatchManager({
@@ -190,7 +195,7 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     const zktecoService = new ZKTecoService({ devices: new AttendanceRepo(db), audit, hub });
 
     return {
-        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, routerWrites, schedules, announcements: announcementRepo, zkteco: zktecoService },
+        ctx: { config, engine, store, groups, scans, services, alerts: alertRepo, audit, hub, auth, desktopSetup, session: null, watch, routerManager, dnsManager, dnsIngest, dnsQueries, dnsPolicies, dnsSyncState, dnsPolicyEngine, flowIngest, securityLoop, trafficFlows, captureSources, control, routerWrites, schedules, announcements: announcementRepo, zkteco: zktecoService },
         bootstrapped,
     };
 }
@@ -445,7 +450,7 @@ const ASSET_TYPES: Record<string, string> = {
 };
 
 // Static assets live in web/public (bun build outputs public/dist there).
-const PUBLIC_DIR = join(import.meta.dir, "..", "..", "public");
+const PUBLIC_DIR = desktopKey ? join(import.meta.dir, "public") : join(import.meta.dir, "..", "..", "public");
 
 async function serveStatic(pathname: string): Promise<Response> {
     const requested = pathname === "/" ? "/index.html" : pathname;
@@ -466,9 +471,17 @@ async function serveStatic(pathname: string): Promise<Response> {
 const { ctx, bootstrapped } = await buildContext();
 
 export const server = Bun.serve({
-    port: ctx.config.port,
+    port: desktopKey ? 0 : ctx.config.port,
+    hostname: desktopKey ? "127.0.0.1" : undefined,
     fetch(request, server) {
         const url = new URL(request.url);
+        if (desktopKey) {
+            const host = `127.0.0.1:${server.port}`;
+            const origin = request.headers.get("Origin");
+            if (request.headers.get("Host") !== host || (origin && origin !== `http://${host}`)) {
+                return new Response("Forbidden", { status: 403 });
+            }
+        }
         if (url.pathname === "/api/v1/ws") {
             // Live-update socket. Browsers cannot set headers on a WebSocket
             // handshake, so the session token arrives in the query string —
@@ -548,7 +561,13 @@ if (ctx.dnsManager.configured) {
             `(write control ${ctx.dnsManager.safeConfig()?.enableWriteControl ? "enabled" : "DISABLED — sync will report skipped"})`,
     );
 }
-if (bootstrapped) {
+if (desktopKey) {
+    // Parent observes only this readiness line. Its stdin pipe closes even
+    // if the webview process crashes, so no local service is left behind.
+    process.stdin.on("end", () => process.exit(0));
+    process.stdin.resume();
+    console.log(`HOMELAN_READY ${server.port} ${ctx.desktopSetup ? "setup" : "login"}`);
+} else if (bootstrapped) {
     if (ctx.config.adminPasswordGenerated) {
         console.log("[portwatch] initial admin password saved in the data directory as initial-admin-password (0600). Store it securely and remove the file.");
     } else {

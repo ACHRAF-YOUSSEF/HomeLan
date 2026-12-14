@@ -1,0 +1,26 @@
+[package]
+name = "homelan-desktop"
+version = "0.1.0"
+description = "Desktop client for the Homelan network dashboard"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# Keep the GUI toolchain independent of the CLI and Docker engine builds.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+homelan-engine = { path = "../../crates/homelan-engine" }
+getrandom = "0.3"
+tokio = { version = "1", features = ["net", "io-util", "process", "time", "sync"] }
+tauri = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+debug = 0

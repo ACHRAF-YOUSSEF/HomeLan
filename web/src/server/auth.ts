@@ -36,8 +36,7 @@ export function tokenHash(token: string): string {
  * Database-backed auth for administrative operations.
  *
  * - Passwords are argon2id hashes (Bun.password) in the users table; the
- *   initial admin is bootstrapped from PORTWATCH_ADMIN_PASSWORD exactly once,
- *   after which the database is authoritative and the env var is ignored.
+ *   initial admin is bootstrapped once via web startup or desktop setup.
  * - Sessions are persistent: the raw bearer token is never stored, only its
  *   SHA-256 hash, so tokens survive a restart and a DB dump stays useless.
  * - Because tokens live in a header (not a cookie), this API is not
@@ -65,14 +64,14 @@ export class AuthService {
    * later calls are no-ops so a changed env var can never silently alter
    * an existing account.
    */
-  async bootstrapAdmin(password: string, generated: boolean): Promise<boolean> {
+  async bootstrapAdmin(password: string, generated: boolean | "desktop"): Promise<boolean> {
     if (this.users.count() > 0) return false;
     const hash = await Bun.password.hash(password, { algorithm: "argon2id" });
     const user = this.users.create("admin", hash, "admin");
     this.audit.append({
       actor: user.username,
       action: "admin_bootstrap",
-      detail: `initial admin account created (${generated ? "generated password" : "password from environment"})`,
+      detail: `initial admin account created (${generated === "desktop" ? "desktop setup" : generated ? "generated password" : "password from environment"})`,
       result: "ok",
     });
     return true;

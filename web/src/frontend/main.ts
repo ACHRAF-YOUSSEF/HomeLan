@@ -7,6 +7,11 @@ import type { ViewModule } from "./view-types";
 import { ShieldCheck, Waypoints } from "lucide";
 
 const VIEWS: Record<string, ViewModule> = {};
+const desktopLogin = document.querySelector<HTMLTemplateElement>("#desktop-login");
+if (desktopLogin && /^#setup=[a-f0-9]{64}$/.test(location.hash)) {
+    sessionStorage.setItem("homelan.setup", location.hash.slice(7));
+    history.replaceState(null, "", location.pathname);
+}
 
 async function registerViews(): Promise<void> {
     const [overview, devices, scanner, ports, management, bandwidth, topology, monitoring, history, router, dns, dnsPolicies, traffic, security, office, audit] =
@@ -78,7 +83,7 @@ function renderSidebar(activeId: string): string {
         <aside class="sidebar">
             <div class="brand">
                 <span class="logo">${iconSvg(ShieldCheck, "", 26)}</span>
-                <div><h1>PortWatch</h1><small>network administration</small></div>
+                <div><h1>${desktopLogin ? "Homelan" : "PortWatch"}</h1><small>network administration</small></div>
             </div>
             ${items}
             <div class="sidebar-footer">
@@ -92,7 +97,8 @@ function escSub(text: string): string {
 }
 
 function renderLogin(root: HTMLElement): void {
-    root.innerHTML = `
+    const setupKey = desktopLogin ? sessionStorage.getItem("homelan.setup") : null;
+    root.innerHTML = desktopLogin?.innerHTML ?? `
         <div class="login-wrap">
             <form class="login-card" data-act="login-form">
                 <h1>${iconSvg(ShieldCheck, "", 24)} PortWatch</h1>
@@ -105,15 +111,42 @@ function renderLogin(root: HTMLElement): void {
             </form>
         </div>`;
 
+    if (desktopLogin) {
+        root.querySelectorAll<HTMLElement>("[data-setup]").forEach(el => el.hidden = !setupKey);
+        root.querySelectorAll<HTMLElement>("[data-returning]").forEach(el => el.hidden = !!setupKey);
+        const input = root.querySelector<HTMLInputElement>("#password")!;
+        input.autocomplete = setupKey ? "new-password" : "current-password";
+        if (setupKey) input.minLength = 10;
+        root.querySelector<HTMLInputElement>("#confirm")!.disabled = !setupKey;
+        root.querySelector("[data-show]")!.addEventListener("click", (event) => {
+            const toggle = event.currentTarget as HTMLButtonElement;
+            const show = input.type === "password";
+            input.type = show ? "text" : "password";
+            toggle.setAttribute("aria-pressed", String(show));
+            toggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+            toggle.textContent = show ? "Hide" : "Show";
+        });
+        input.focus();
+    }
     root.querySelector<HTMLFormElement>('[data-act="login-form"]')?.addEventListener("submit", async (event) => {
         event.preventDefault();
         const password = String(root.querySelector<HTMLInputElement>("#password")?.value ?? "");
+        const button = root.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+        const message = root.querySelector<HTMLElement>("[role=alert]");
+        button.disabled = true;
         try {
-            await store.login(password);
+            if (setupKey && password !== root.querySelector<HTMLInputElement>("#confirm")?.value) {
+                throw new Error("The passwords don’t match.");
+            }
+            await store.login(password, setupKey ?? undefined);
+            if (desktopLogin) sessionStorage.removeItem("homelan.setup");
             toast("Signed in");
             await boot();
         } catch (error) {
-            toast((error as Error).message, "error", 6000);
+            if (message) message.textContent = (error as Error).message;
+            else toast((error as Error).message, "error", 6000);
+        } finally {
+            button.disabled = false;
         }
     });
 }

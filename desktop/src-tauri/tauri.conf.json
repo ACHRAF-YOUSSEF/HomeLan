@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Homelan",
+  "version": "0.1.0",
+  "identifier": "app.homelan.desktop",
+  "build": {
+    "frontendDist": "../launch",
+    "beforeDevCommand": "bun run prepare.ts",
+    "beforeBuildCommand": "bun run prepare.ts"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "category": "Utility",
+    "externalBin": ["binaries/homelan-server"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  }
+}
