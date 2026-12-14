@@ -38,7 +38,7 @@ const module: ViewModule = {
         return `
         <div class="row" style="margin-bottom:14px">
             <input class="input" id="audit-search" placeholder="Filter by action, IP, actor…" value="${esc(query)}" style="max-width:320px" />
-            <select class="input" id="audit-result" style="max-width:140px">
+            <select class="input" id="audit-result" aria-label="Filter by result" style="max-width:140px">
                 <option value="" ${resultFilter === "" ? "selected" : ""}>All results</option>
                 <option value="ok" ${resultFilter === "ok" ? "selected" : ""}>OK only</option>
                 <option value="error" ${resultFilter === "error" ? "selected" : ""}>Errors only</option>

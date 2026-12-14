@@ -35,7 +35,7 @@ const module: ViewModule = {
             </div>
             <div class="card">
                 <h3>This host</h3>
-                <p class="card-sub">Reported by the Rust CLI on this machine.</p>
+                <p class="card-sub">Reported by the Rust engine.</p>
                 ${hostRow(state.info)}
             </div>
         </div>
@@ -239,9 +239,9 @@ function postForm(): string {
 function alertsCard(state: Parameters<typeof module.render>[0]): string {
     const open = state.alerts.filter((a) => a.status === "open" && a.kind === "unknown_device");
     if (open.length === 0) {
-        return `<p class="dim" style="margin:0">No open alerts — every discovered device carries a category or trust assignment.</p>`;
+        return `<p class="dim" style="margin:0">No open unknown-device alerts.</p>`;
     }
-    return `<table class="data">
+    return `<div class="table-wrap"><table class="data">
         <thead><tr><th>Subject</th><th>Detail</th><th>Raised</th><th></th></tr></thead>
         <tbody>
             ${open.map((a) => `
@@ -252,7 +252,7 @@ function alertsCard(state: Parameters<typeof module.render>[0]): string {
                     <td><button class="btn btn-sm btn-ghost" data-act="alert-dismiss" data-id="${a.id}">Dismiss</button></td>
                 </tr>`).join("")}
         </tbody>
-    </table>`;
+    </table></div>`;
 }
 
 function monitoringRow(state: Parameters<typeof module.render>[0]): string {

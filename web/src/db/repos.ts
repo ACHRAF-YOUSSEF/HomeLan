@@ -123,7 +123,8 @@ export class DeviceRepo {
   }
 
   /** Inserts a brand-new device row (first scan sighting or overlay import). */
-  insert(record: DeviceRecord): void {
+  insert(record: DeviceRecord): string {
+    const id = crypto.randomUUID();
     this.db
       .query(
         `INSERT INTO devices (id, ip, hostname, mac, vendor, mac_local, name, category, trusted,
@@ -132,7 +133,7 @@ export class DeviceRepo {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        crypto.randomUUID(),
+        id,
         record.ip,
         record.hostname ?? null,
         record.mac ?? null,
@@ -150,6 +151,7 @@ export class DeviceRepo {
         record.openPorts ? JSON.stringify(record.openPorts) : null,
         record.lastScanSubnet ?? null,
       );
+    return id;
   }
 
   /**

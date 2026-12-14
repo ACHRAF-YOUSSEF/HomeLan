@@ -7,7 +7,7 @@
   --border: #2c313a;
   --text: #e6e8ec;
   --text-dim: #9aa1ad;
-  --text-faint: #6b7280;
+  --text-faint: #939caa;
   --accent: #4f9cf9;
   --accent-soft: rgba(79, 156, 249, 0.14);
   --ok: #34d399;
@@ -152,7 +152,7 @@ table.data tr.clickable:hover { background: var(--bg-hover); cursor: pointer; }
 }
 .btn:hover { background: var(--bg-hover); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #101216; }
 .btn-primary:hover { filter: brightness(1.1); background: var(--accent); }
 .btn-danger { background: rgba(248, 113, 113, 0.9); border-color: transparent; color: #1a0b0b; }
 .btn-danger:hover { filter: brightness(1.08); background: var(--err); }
@@ -257,10 +257,13 @@ table.data tr.clickable:hover { background: var(--bg-hover); cursor: pointer; }
 /* ---------------------------------------------------------------- responsive */
 
 @media (max-width: 1080px) { .grid.cols-4 { grid-template-columns: repeat(2, minmax(0,1fr)); } .grid.cols-3 { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+.menu-btn { display: none; }
 @media (max-width: 900px) {
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: fixed; z-index: 20; transform: translateX(-100%); transition: transform 0.2s ease; box-shadow: 20px 0 60px rgba(0,0,0,0.5); }
   .sidebar.open { transform: none; }
   .menu-btn { display: inline-flex; }
 }
-.menu-btn { display: none; }
+@media (max-width: 600px) {
+  .grid.cols-4, .grid.cols-3, .grid.cols-2 { grid-template-columns: minmax(0, 1fr); }
+}

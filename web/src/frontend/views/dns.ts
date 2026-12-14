@@ -289,7 +289,7 @@ function coverageBlock(): string {
     return `
         <p class="card-sub">Which clients are <strong>actually sending DNS queries to Homelan's resolver</strong> in a window — measured from Homelan's own mirrored query log, never a live probe, so the picture stays honest while the instance is unreachable. A device that never appears did not use this DNS at all (DoH, VPN, a hardcoded resolver, or no DNS configured), and no DNS policy can reach it. Coverage is mirrored history: it outlives the instance configuration and is pruned after the retention window.</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-            <select id="cov-window" class="input" style="max-width:180px">
+            <select id="cov-window" aria-label="DNS coverage period" class="input" style="max-width:180px">
                 ${COVERAGE_WINDOWS.map(([hours, label]) => `<option value="${hours}" ${coverage?.windowHours === hours ? "selected" : ""}>${label}</option>`).join("")}
             </select>
             <button class="btn btn-sm" type="button" data-act="cov-load">Load coverage</button>

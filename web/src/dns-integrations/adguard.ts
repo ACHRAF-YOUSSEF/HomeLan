@@ -365,7 +365,12 @@ export class AdGuardHomeProvider implements DnsProvider {
 
   async addClient(name: string, ids: string[]): Promise<void> {
     this.requireWriteControl("add a client");
-    await this.request("clients/add", { method: "POST", body: { name, ids } });
+    // AdGuard otherwise defaults these booleans to false, silently bypassing
+    // filtering for the very client targeted by the policy.
+    await this.request("clients/add", {
+      method: "POST",
+      body: { name, ids, use_global_settings: true, filtering_enabled: true, use_global_blocked_services: true },
+    });
   }
 
   async updateClient(originalName: string, client: DnsClientInfo): Promise<void> {

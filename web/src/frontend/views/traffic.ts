@@ -260,7 +260,7 @@ function flowsBlock(): string {
             <input id="fl-src" class="input mono" style="max-width:160px" placeholder="Source IP" value="${esc(flSrcIp)}" />
             <input id="fl-dst" class="input mono" style="max-width:160px" placeholder="Destination IP" value="${esc(flDstIp)}" />
             <input id="fl-proto" class="input mono" style="max-width:110px" placeholder="Proto (tcp…)" value="${esc(flProto)}" />
-            <select id="fl-limit" class="input" style="max-width:190px">
+            <select id="fl-limit" aria-label="Flow limit" class="input" style="max-width:190px">
                 ${FLOW_LIMITS.map(([value, label]) => `<option value="${value}" ${flLimit === value ? "selected" : ""}>${label}</option>`).join("")}
             </select>
             <button class="btn btn-sm" type="button" data-act="flows-load">Load flows</button>

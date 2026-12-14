@@ -23,6 +23,23 @@ import { badRequest } from "./http";
 
 type RouteHandler = (request: Request, ctx: AppContext) => Promise<Response>;
 
+// Domain syntax, conflicting rules and assignment targets are checked by
+// the shared handlers. Validate the wire shape before forwarding the body.
+const policyFields = z.object({
+    name: z.string(),
+    spec: z.object({
+        blockDomains: z.array(z.string()),
+        allowDomains: z.array(z.string()),
+    }).strict(),
+    assignments: z.array(z.object({
+        targetType: z.enum(["device", "group"]),
+        targetId: z.string(),
+        priority: z.number().optional(),
+        validFrom: z.string().nullish(),
+        validUntil: z.string().nullish(),
+    }).strict()).optional(),
+}).strict();
+
 /**
  * Request-body schemas for every route that carries one, keyed by
  * "METHOD /path" with `:param` placeholders for variable segments. A route
@@ -65,6 +82,8 @@ const BODY_SCHEMAS: Record<string, z.ZodType> = {
         })
         .strict(),
     "POST /groups": z.object({ name: z.string() }).strict(),
+    "POST /dns/policies": policyFields.extend({ kind: z.string().optional() }),
+    "PUT /dns/policies/:id": policyFields.partial(),
     "POST /groups/:id/members": z.object({ ip: z.string() }).strict(),
     "POST /control/block": z
         .object({ ip: z.string(), confirm: z.boolean().optional() })

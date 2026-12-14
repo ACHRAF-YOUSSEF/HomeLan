@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import type { WsConnectionData } from "./ws-hub";
 import { extname, join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import { loadConfig } from "./config";
-import { AuthService } from "./auth";
+import { AuthService, tokenHash } from "./auth";
 import { WsHub } from "./ws-hub";
 import { openDatabase } from "../db/index";
 import { BUNDLED_MIGRATIONS_DIR, runMigrations } from "../db/migrations";
@@ -87,8 +88,16 @@ async function buildContext(): Promise<{ ctx: AppContext; bootstrapped: boolean 
     // Auth is database-backed: argon2id user hashes, persistent hashed
     // sessions. PORTWATCH_ADMIN_PASSWORD only seeds the very first boot;
     // afterwards the users table is authoritative and the env var is ignored.
-    const auth = new AuthService(new UserRepo(db), new SessionRepo(db), audit);
+    const users = new UserRepo(db);
+    const auth = new AuthService(users, new SessionRepo(db), audit);
+    if (config.adminPasswordGenerated && users.count() === 0) {
+        // Fail before creating an inaccessible account if handoff is impossible.
+        writeFileSync(join(config.dataDir, "initial-admin-password"), config.adminPassword + "\n", {
+            mode: 0o600, flag: "wx",
+        });
+    }
     const bootstrapped = await auth.bootstrapAdmin(config.adminPassword, config.adminPasswordGenerated);
+    config.adminPassword = "";
 
     const watch = new WatchManager({
         engine,
@@ -464,19 +473,27 @@ export const server = Bun.serve({
             // Live-update socket. Browsers cannot set headers on a WebSocket
             // handshake, so the session token arrives in the query string —
             // the same contract the old /api/events SSE stream had.
-            const session = ctx.auth.validate(url.searchParams.get("token"));
-            if (!session) return new Response("unauthorized", { status: 401 });
-            const upgraded = server.upgrade(request, { data: { username: session.username } });
+            const token = url.searchParams.get("token");
+            const session = ctx.auth.validate(token);
+            if (!token || !session) return new Response("unauthorized", { status: 401 });
+            const upgraded = server.upgrade(request, {
+                data: { sessionHash: tokenHash(token), expiresAtMs: session.expiresAtMs },
+            });
             if (!upgraded) return new Response("upgrade failed", { status: 500 });
             return; // Bun completes the 101 Switching Protocols
         }
+        // Obtain the peer before v1 constructs a new Request. Forwarded
+        // headers from directly connected clients are not authenticated.
+        const requestCtx = request.method === "POST"
+            ? { ...ctx, peer: server.requestIP(request)?.address }
+            : ctx;
         if (url.pathname.startsWith("/api/v1/")) {
             // Versioned surface: zod body schemas + { data } envelope, on
             // top of the routing/auth/RBAC below.
-            return v1Dispatch(request, ctx, apiRoute).catch(toErrorResponse);
+            return v1Dispatch(request, requestCtx, apiRoute).catch(toErrorResponse);
         }
         if (url.pathname.startsWith("/api/")) {
-            return apiRoute(request, ctx).catch(toErrorResponse);
+            return apiRoute(request, requestCtx).catch(toErrorResponse);
         }
         return serveStatic(url.pathname).catch((error) => {
             console.error("[static]", error);
@@ -533,7 +550,7 @@ if (ctx.dnsManager.configured) {
 }
 if (bootstrapped) {
     if (ctx.config.adminPasswordGenerated) {
-        console.log(`[portwatch] created initial admin user; generated password (not stored): ${ctx.config.adminPassword}`);
+        console.log("[portwatch] initial admin password saved in the data directory as initial-admin-password (0600). Store it securely and remove the file.");
     } else {
         console.log("[portwatch] created initial admin user 'admin' (password from PORTWATCH_ADMIN_PASSWORD)");
     }

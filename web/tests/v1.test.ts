@@ -437,6 +437,37 @@ describe("v1 RBAC matches the legacy surface", () => {
     });
 });
 
+describe("dashboard DNS policy requests", () => {
+    test("malformed path encodings return a client error", async () => {
+        for (const address of ["%zz", "%3999.0.0.1"]) {
+            expect((await fetch(`${base}/api/v1/devices/${address}`, { headers: json(tokens.viewer) })).status).toBe(400);
+        }
+    });
+
+    test("strict create, assignment, update and deletion through v1", async () => {
+        const url = `${base}/api/v1/dns/policies`;
+        const headers = json(tokens.operator);
+        const draft = {
+            name: "QA policy",
+            spec: { blockDomains: ["blocked.test"], allowDomains: ["allowed.test"] },
+            assignments: [{ targetType: "device", targetId: IDENTITY_UUID }],
+        };
+        const method = "POST";
+        expect((await fetch(url, { method, headers, body: JSON.stringify({ ...draft, unknown: 1 }) })).status).toBe(400);
+        const body = JSON.stringify(draft);
+        expect((await fetch(url, { method, headers: json(tokens.viewer), body })).status).toBe(403);
+        const created = await fetch(url, { method, headers, body });
+        expect(created.status).toBe(201);
+        const { data } = await created.json() as { data: { id: string; assignments: { targetId: string }[] } };
+        expect(data.assignments[0].targetId).toBe(IDENTITY_UUID);
+        const item = `${url}/${data.id}`;
+        const updated = await fetch(item, { method: "PUT", headers, body: JSON.stringify({ name: "Updated" }) });
+        expect(updated.status).toBe(200);
+        expect((await updated.json() as { data: { name: string } }).data.name).toBe("Updated");
+        expect((await fetch(item, { method: "DELETE", headers })).status).toBe(200);
+    });
+});
+
 describe("legacy surface keeps working", () => {
     test("/api/devices still answers unwrapped", async () => {
         const body = await (await fetch(`${base}/api/devices`, { headers: json(tokens.admin) })).json() as { devices?: unknown[]; data?: unknown };
@@ -456,6 +487,15 @@ describe("live updates over WebSocket (/api/v1/ws)", () => {
             ws.onclose = () => { clearTimeout(timer); reject(new Error("ws closed before open")); };
         });
     }
+
+    test("logout closes sockets for the revoked session", async () => {
+        const token = await v1Login("viewer", VIEWER_PASSWORD);
+        const socket = await openSocket(token);
+        const closed = new Promise<number>((resolve) => { socket.onclose = (event) => resolve(event.code); });
+        const response = await fetch(`${base}/api/v1/logout`, { method: "POST", headers: json(token) });
+        expect(response.status).toBe(200);
+        expect(await closed).toBe(1008);
+    });
 
     test("an authenticated socket receives server broadcasts", async () => {
         const ws = await openSocket(tokens.admin);

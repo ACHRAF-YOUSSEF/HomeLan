@@ -3,7 +3,8 @@ import type { ServerEvent } from "../shared/types";
 
 /** Per-connection data attached at upgrade time (see main.ts). */
 export interface WsConnectionData {
-    username: string;
+    sessionHash: string;
+    expiresAtMs: number;
 }
 
 export type WsHubSocket = ServerWebSocket<WsConnectionData>;
@@ -15,8 +16,7 @@ export type WsHubSocket = ServerWebSocket<WsConnectionData>;
  * inventory_changed) carries over unchanged.
  *
  * The dashboard is push-only: clients never send meaningful messages, and
- * authorization happened at handshake time (valid session token), exactly
- * like the SSE endpoint it replaces.
+ * logout closes the matching sockets and expired sessions receive no frames.
  */
 export class WsHub {
     private readonly sockets = new Set<WsHubSocket>();
@@ -33,14 +33,26 @@ export class WsHub {
         if (this.sockets.size === 0) this.clearHeartbeat();
     }
 
+    disconnect(sessionHash: string): void {
+        for (const socket of this.sockets) {
+            if (socket.data.sessionHash === sessionHash) this.endSession(socket);
+        }
+    }
+
+    private endSession(socket: WsHubSocket): void {
+        this.remove(socket);
+        socket.close(1008, "session ended");
+    }
+
     broadcast<T>(type: ServerEvent["type"], payload: T): void {
         const message = JSON.stringify({ type, payload });
         for (const socket of [...this.sockets]) {
             try {
-                socket.send(message);
+                if (Date.now() >= socket.data.expiresAtMs) this.endSession(socket);
+                else socket.send(message);
             } catch {
                 // Client vanished mid-write; drop it.
-                this.sockets.delete(socket);
+                this.remove(socket);
             }
         }
     }
@@ -69,9 +81,10 @@ export class WsHub {
         this.heartbeat = setInterval(() => {
             for (const socket of [...this.sockets]) {
                 try {
-                    socket.ping();
+                    if (Date.now() >= socket.data.expiresAtMs) this.endSession(socket);
+                    else socket.ping();
                 } catch {
-                    this.sockets.delete(socket);
+                    this.remove(socket);
                 }
             }
         }, 30_000);

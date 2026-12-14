@@ -185,8 +185,14 @@ export function requireString(body: Record<string, unknown>, field: string): str
 
 /** Extracts an optional numeric path parameter, validating it as IPv4. */
 export function requireIpParam(id: string): string {
-  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(decodeURIComponent(id))) badRequest(`'${id}' is not a valid device id (IPv4)`);
-  const parts = id.split(".").map(Number);
+  let address: string;
+  try {
+    address = decodeURIComponent(id);
+  } catch {
+    badRequest("invalid device address encoding");
+  }
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(address)) badRequest(`'${id}' is not a valid device id (IPv4)`);
+  const parts = address.split(".").map(Number);
   if (parts.some((p) => p > 255)) badRequest(`'${id}' is not a valid IPv4 address`);
-  return decodeURIComponent(id);
+  return address;
 }

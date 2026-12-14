@@ -5,8 +5,7 @@
 #   engine     — Rust command API + resident watch loop (stateless, never persists)
 #   dashboard  — Bun server: SQLite, auth, SPA, /api/v1, WebSocket
 #
-# Later phases add AdGuard DNS, the nginx web/api split, and ZKTeco; this file
-# deliberately contains no placeholders for functionality that does not exist.
+# AdGuard Home is configured separately through the dashboard.
 #
 # Security rules (audit §9/§10): no privileged containers, no docker socket,
 # no host PID, no NET_ADMIN, non-root uids (10001), all capabilities dropped,
@@ -14,9 +13,8 @@
 # pinned here (pin digests at release time).
 #
 # Single approved capability exception (audit §10): the engine gets NET_RAW —
-# and nothing else — so Phase 4 packet capture can read raw frames. It is
-# read-only at the kernel level (cannot craft or inject traffic), engine-only,
-# and never granted to the dashboard.
+# and nothing else — for optional packet capture. The application drops the
+# sender. The capability itself is not receive-only.
 
 name: homelan
 
@@ -52,8 +50,7 @@ services:
     cap_drop:
       - ALL
     # audit §10 single exception: NET_RAW lets the Phase 4 capture module read
-    # raw frames from the host network (network_mode: host above). It grants
-    # receive-only access — no crafting/injecting — and stays engine-only.
+    # raw frames from the host network (network_mode: host above) if effective.
     # Everything else remains dropped.
     cap_add:
       - NET_RAW
@@ -86,10 +83,12 @@ services:
       PORT: "3000"
       PORTWATCH_DATA_DIR: /data
       # Seeds the FIRST boot only; afterwards the users table is authoritative
-      # and this is ignored. Unset → a password is generated and printed once
-      # in the container logs (dev flow — set a real one for production).
+      # and this is ignored. Unset → generated in /data/initial-admin-password.
       PORTWATCH_ADMIN_PASSWORD: ${PORTWATCH_ADMIN_PASSWORD:-}
       PORTWATCH_PROTECTED_IPS: ${PORTWATCH_PROTECTED_IPS:-}
+      HOMELAN_FLOW_RETENTION_DAYS: ${HOMELAN_FLOW_RETENTION_DAYS:-30}
+      HOMELAN_DNS_QUERY_RETENTION_DAYS: ${HOMELAN_DNS_QUERY_RETENTION_DAYS:-30}
+      HOMELAN_DNS_POLICY_SYNC_INTERVAL_SECONDS: ${HOMELAN_DNS_POLICY_SYNC_INTERVAL_SECONDS:-60}
       HOMELAN_ENGINE_URL: ${HOMELAN_ENGINE_URL:-http://172.28.0.1:8787}
       HOMELAN_ENGINE_TOKEN: ${HOMELAN_ENGINE_TOKEN:?HOMELAN_ENGINE_TOKEN is required — copy .env.example to .env and set it}
     volumes:

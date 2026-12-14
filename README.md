@@ -99,7 +99,7 @@ authorized router/AP interfaces.
 
 - **Rust engine** (`crates/homelan-engine`): a resident HTTP command API (discovery, port scans, watch loop) gated by a bearer token; the dashboard talks to it over HTTP and never shells out to the CLI. The standalone CLI stays fully usable on its own.
 - **Bun + TypeScript backend**: HTTP server, auth (argon2id + hashed sessions + RBAC), WebSocket event hub, scan scheduling, SQLite storage, audit log, router provider abstraction. Runtime dependency kept minimal (`zod`); `lucide` is bundled into the frontend only.
-- **Vanilla TypeScript frontend** (no UI framework): dark-themed single-page app with 11 sidebar sections — Overview, Devices, Network Scanner, Port Scanner, Device Management, Bandwidth, Network Topology, Monitoring, Scan History, Router Settings, Audit Logs.
+- **Vanilla TypeScript frontend** (no UI framework) with 16 dashboard views including inventory, topology, DNS policies, traffic, security and office resources.
 
 ### Quick start
 
@@ -109,19 +109,19 @@ bun install
 bun run dev        # builds the frontend, serves on http://localhost:3000
 ```
 
-On first login without a configured password, one is generated and printed to
-the startup log. Configuration lives entirely in environment variables — nothing
-is hardcoded:
+On first boot without a configured password the dashboard creates
+`initial-admin-password` (mode 0600) in its data directory. Store the password
+securely and remove the file. Existing accounts keep their stored hashes.
 
 | Variable | Purpose |
 | --- | --- |
 | `PORT` | Listen port (default 3000) |
-| `PORTWATCH_ADMIN_PASSWORD` | Dashboard login password (generated + logged if unset) |
+| `PORTWATCH_ADMIN_PASSWORD` | Initial admin password (generated if blank or unset) |
 | `PORTWATCH_PROTECTED_IPS` | Comma-separated IPs that can never be blocked (e.g. your gateway) |
 | `PORTWATCH_HISTORY` | Scan history file path (defaults to `~/.local/share/portwatch/history.json`) |
 | `PORTWATCH_DATA_DIR` | Runtime state directory (inventory, audit, schedules, router config); defaults to `<repo>/data` |
-| `HOMELAN_ENGINE_URL` | Base URL of the engine command API (fail-closed: the dashboard refuses to start without it) |
-| `HOMELAN_ENGINE_TOKEN` | Bearer token for the engine (≥16 chars, fail-closed) |
+| `HOMELAN_ENGINE_URL` | Engine API base URL. Scanning is unavailable without a configured engine. |
+| `HOMELAN_ENGINE_TOKEN` | Bearer token required by the engine (≥16 chars) |
 
 ### Docker deployment
 

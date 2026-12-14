@@ -1,5 +1,5 @@
-# Homelan dev overlay — hot-reloading dashboard, isolated data volume,
-# obviously-dev credentials. Use together with the production file:
+# Homelan dev overlay — hot-reloading server, isolated data volume.
+# Use together with the production file:
 #
 #   docker compose -f compose.yaml -f compose.dev.yaml up
 #
@@ -14,15 +14,11 @@ services:
   dashboard:
     command: ["bun", "--watch", "src/server/main.ts"]
     volumes:
-      # Live source; node_modules stays in its own volume so host and
-      # container dependencies never mix.
-      - ../web:/app
-      - dashboard-node-modules:/app/node_modules
+      # Keep the image's dependencies and bundled SPA visible on a clean checkout.
+      - ./web/src:/app/src:ro
       - homelan-data-dev:/data
     environment:
       PORTWATCH_DATA_DIR: /data
-      # Dev-only: never use these values anywhere reachable from a real LAN.
-      PORTWATCH_ADMIN_PASSWORD: dev-admin-not-a-secret
       HOMELAN_ENGINE_URL: ${HOMELAN_ENGINE_URL:-http://172.28.0.1:8787}
 
   engine:
@@ -30,5 +26,4 @@ services:
       HOMELAN_ENGINE_TOKEN: ${HOMELAN_ENGINE_TOKEN:?HOMELAN_ENGINE_TOKEN is required — see .env.example}
 
 volumes:
-  dashboard-node-modules:
   homelan-data-dev:

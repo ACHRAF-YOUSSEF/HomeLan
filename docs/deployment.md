@@ -1,4 +1,4 @@
-# Homelan — Deployment (Phase 1)
+# Homelan deployment
 
 Self-hosted LAN administration on Docker Compose. Profile B topology: your
 existing router (e.g. TP-Link Archer AX1500) stays the gateway; Homelan adds
@@ -23,8 +23,8 @@ public API surface.
 cp .env.example .env
 # Set HOMELAN_ENGINE_TOKEN (openssl rand -hex 32) and optionally
 # PORTWATCH_ADMIN_PASSWORD. If the admin password is left empty, a
-# one-time generated password is printed in the dashboard container logs
-# on first boot only.
+# generated password is saved in /data/initial-admin-password (0600).
+# Store it securely and remove the file after retrieval.
 
 scripts/diagnostics.sh          # read-only pre-flight; exit 0 = go
 docker compose up -d --build
@@ -42,13 +42,19 @@ docker compose down                 # stop (data survives in the volume)
 docker compose up -d                # start again
 ```
 
-Data lives in the named volume `homelan-data` (SQLite DB, audit log, router
-config). `docker compose down -v` **destroys it** — back up first:
+The dashboard stores SQLite and integration credentials in the Compose
+volume mounted at `/data`. Its actual name includes the project prefix.
+For a full backup, stop the dashboard during a maintenance window, copy
+`/data/.` from the stopped dashboard container to a new private directory
+with `docker compose cp dashboard:/data/. <directory>`, then start the dashboard.
+Encrypt backups and protect access to them. For database-only backups,
+SQLite's `VACUUM INTO` produces a consistent snapshot in a new file.
 
-```bash
-docker run --rm -v homelan-data:/data -v "$PWD:/backup" alpine \
-  tar czf /backup/homelan-backup.tgz -C /data .
-```
+Test restores in a fresh isolated volume with network writes disabled.
+Keep the database and any WAL files together and preserve ownership for UID
+10001. Check `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, migration
+versions and a sample of records before considering a cutover. A database
+snapshot alone omits file-backed integration settings.
 
 ## Updates
 
@@ -67,9 +73,10 @@ additive.
 docker compose -f compose.yaml -f compose.dev.yaml up
 ```
 
-The overlay hot-reloads the dashboard (`bun --watch`, source mounted), uses
-a separate `homelan-data-dev` volume, and obviously-dev credentials. The
-engine still runs its production image — rebuild it with
+The overlay hot-reloads the server (`bun --watch`, source mounted read-only),
+uses a separate `homelan-data-dev` volume and inherits the configured admin
+seed. Rebuild the dashboard image for frontend changes. The
+engine still runs its production image. Rebuild it with
 `docker compose -f compose.yaml -f compose.dev.yaml build engine` after Rust
 changes.
 
@@ -89,8 +96,9 @@ the same `HOMELAN_ENGINE_*` variables.)
 
 ## Security notes
 
-- Containers run as uid 10001, all capabilities dropped, read-only root
-  filesystems, `no-new-privileges`.
+- Containers run as UID 10001 with read-only root filesystems and
+  `no-new-privileges`. Compose drops all capabilities and requests only
+  `NET_RAW` for the engine. Check effective capabilities separately.
 - The engine requires a bearer token (≥16 chars) on every request including
   health, and refuses to start without an explicit bind address. Never set
   `HOMELAN_ENGINE_BIND=0.0.0.0`.
@@ -99,13 +107,14 @@ the same `HOMELAN_ENGINE_*` variables.)
 - Login is rate-limited (5 failures / 60 s / client). RBAC gates every
   `/api/v1` route at a single chokepoint.
 
-## Known Phase 1 limits (stated honestly)
+## Deployment limits
 
-- No DNS filtering yet — AdGuard Home integration arrives in a later phase;
-  nothing in this stack blocks or redirects DNS traffic.
-- Traffic visibility comes from scans and the watch loop, not packet
-  capture; the engine has no raw-socket access and claims no more.
-- Router integration is read-only; router config changes are never applied
-  silently.
+- AdGuard Home is external. DNS policies require explicit write control
+  and only affect queries that reach that resolver. Check filtering settings
+  on previously created clients before relying on policy enforcement.
+- Optional capture can fail even with a healthy engine when the non-root
+  process lacks effective `NET_RAW`. Visibility is limited to frames observed
+  on the selected interface.
+- Router writes require explicit configuration and provider support.
 - No user-management API yet: rotating the admin password means editing the
   SQLite users table directly.

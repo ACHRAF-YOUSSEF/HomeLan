@@ -47,7 +47,7 @@ const module: ViewModule = {
 
         return `
         <div class="row" style="margin-bottom:14px">
-            <select class="input" id="hist-subnet" style="max-width:260px">
+            <select class="input" id="hist-subnet" aria-label="Filter history by subnet" style="max-width:260px">
                 <option value="">All subnets</option>
                 ${subnets.map((s) => `<option value="${esc(s)}" ${s === subnetFilter ? "selected" : ""}>${esc(s)}</option>`).join("")}
             </select>

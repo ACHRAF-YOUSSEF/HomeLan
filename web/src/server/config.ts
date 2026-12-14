@@ -49,10 +49,11 @@ export function isValidIPv4(value: string): boolean {
 /**
  * Reads configuration from the environment. No secrets are ever hardcoded:
  * the admin password comes from PORTWATCH_ADMIN_PASSWORD or is generated
- * once per start-up and printed to the console log for the operator.
+ * for a fresh database and handed off in a private file.
  */
 export function loadConfig(): AppConfig {
-  const envPassword = process.env["PORTWATCH_ADMIN_PASSWORD"];
+  const configured = process.env["PORTWATCH_ADMIN_PASSWORD"];
+  const envPassword = configured?.trim() ? configured : undefined;
   const adminPasswordGenerated = !envPassword;
   const adminPassword =
     envPassword ??

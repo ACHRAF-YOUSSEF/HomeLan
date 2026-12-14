@@ -1,4 +1,4 @@
-import { openSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -916,6 +916,34 @@ describe("RBAC", () => {
         expect(((await status.json()) as { configured: boolean }).configured).toBe(false);
     });
 });
+
+test("blank seed uses a private file and rate limiting follows the TCP peer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pw-bootstrap-"));
+    const onPort = 56000 + Math.floor(Math.random() * 5000);
+    const url = `http://127.0.0.1:${onPort}`;
+    const server = spawnServer(onPort, dir, { PORTWATCH_ADMIN_PASSWORD: "" });
+    try {
+        expect(await waitUntilHealthy(url, 15_000)).toBe(true);
+        const path = join(dir, "initial-admin-password");
+        expect(statSync(path).mode & 0o777).toBe(0o600);
+        const seed = readFileSync(path, "utf8").trim();
+        expect(seed.length).toBeGreaterThanOrEqual(24);
+        expect(readFileSync(server.logFile, "utf8").includes(seed)).toBe(false);
+        const login = (password: string, suffix: number) => fetch(`${url}/api/v1/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Forwarded-For": `192.0.2.${suffix}` },
+            body: JSON.stringify({ password }),
+        });
+        expect((await login(seed, 1)).status).toBe(200);
+        for (let i = 1; i <= 5; i++) expect((await login("invalid", i)).status).toBe(401);
+        expect((await login(seed, 6)).status).toBe(401);
+    } finally {
+        server.proc.kill("SIGTERM");
+        await server.proc.exited;
+        rmSync(server.logFile, { force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+}, 20000);
 
 describe("persistent sessions", () => {
     test("tokens survive a server restart", async () => {

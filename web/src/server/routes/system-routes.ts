@@ -1,7 +1,8 @@
 import type { LoginResponse } from "../../shared/types";
 import type { AuthSession } from "../auth";
 import type { AppContext } from "./context";
-import { bearerToken, clientKey } from "./context";
+import { bearerToken } from "./context";
+import { tokenHash } from "../auth";
 import { HttpError, jsonResponse, parseBody, requireString } from "./http";
 
 /**
@@ -15,7 +16,7 @@ export async function handleLogin(request: Request, ctx: AppContext): Promise<Re
     const body = await parseBody(request);
     const password = requireString(body, "password");
     const username = body.username === undefined ? "admin" : requireString(body, "username");
-    const session = await ctx.auth.login(clientKey(request), username, password);
+    const session = await ctx.auth.login(ctx.peer ?? "unknown", username, password);
     if (!session) {
         throw new HttpError(401, "unauthorized", "invalid credentials (or too many attempts; wait and retry)");
     }
@@ -25,7 +26,10 @@ export async function handleLogin(request: Request, ctx: AppContext): Promise<Re
 /** POST /api/logout — revokes the presented token (idempotent). */
 export async function handleLogout(request: Request, ctx: AppContext): Promise<Response> {
     const token = bearerToken(request);
-    if (token) ctx.auth.revoke(token);
+    if (token) {
+        ctx.auth.revoke(token);
+        ctx.hub.disconnect(tokenHash(token));
+    }
     return jsonResponse({ ok: true });
 }
 

@@ -62,6 +62,9 @@ impl Config {
                 Ipv4Addr::from_str(raw.trim())
                     .map_err(|_| ConfigError::BindInvalid(raw.trim().to_string()))
             })?;
+        if bind.is_unspecified() {
+            return Err(ConfigError::BindInvalid(bind.to_string()));
+        }
 
         let port = match std::env::var("HOMELAN_ENGINE_PORT") {
             Ok(raw) => raw
@@ -113,6 +116,12 @@ mod tests {
         assert!(matches!(Config::from_env(), Err(ConfigError::BindMissing)));
 
         set("HOMELAN_ENGINE_BIND", "not-an-ip");
+        assert!(matches!(
+            Config::from_env(),
+            Err(ConfigError::BindInvalid(_))
+        ));
+
+        set("HOMELAN_ENGINE_BIND", "0.0.0.0");
         assert!(matches!(
             Config::from_env(),
             Err(ConfigError::BindInvalid(_))

@@ -390,31 +390,46 @@ export class DnsPolicyEngine {
     const toAdd: Array<{ name: string; ids: string[] }> = [];
     const toUpdate: Array<{ originalName: string; client: DnsClientInfo }> = [];
     const toRemove: string[] = [];
+    const desiredNames = new Set(placements.map((p) => p.name));
+    // AdGuard enforces unique client IPs. Reuse the old managed client on
+    // a rename, preserving its settings and avoiding a duplicate-IP add.
+    const staleByIp = new Map(existingClients
+      .filter((c) => c.name.startsWith(CLIENT_PREFIX) && !desiredNames.has(c.name) && c.ids.length === 1)
+      .map((c) => [c.ids[0], c]));
     for (const placement of placements) {
       const ids = [placement.plan.device.ip];
       if (placement.existing === null) {
-        toAdd.push({ name: placement.name, ids });
+        const previous = staleByIp.get(placement.plan.device.ip);
+        if (previous) {
+          toUpdate.push({ originalName: previous.name, client: { ...previous, name: placement.name } });
+        } else {
+          toAdd.push({ name: placement.name, ids });
+        }
       } else if (!sameRules(placement.existing.ids, ids)) {
         toUpdate.push({ originalName: placement.name, client: { ...placement.existing, ids } });
       }
     }
-    const desiredNames = new Set(placements.map((p) => p.name));
+    const updatedNames = new Set(toUpdate.map((u) => u.originalName));
     for (const client of existingClients) {
       // Stale cleanup removes ONLY clients Homelan created itself; operator
       // clients are never touched.
-      if (client.name.startsWith(CLIENT_PREFIX) && !desiredNames.has(client.name)) toRemove.push(client.name);
+      if (client.name.startsWith(CLIENT_PREFIX) && !desiredNames.has(client.name) && !updatedNames.has(client.name)) toRemove.push(client.name);
     }
     const changed = rulesChanged || toAdd.length + toUpdate.length + toRemove.length > 0;
 
-    if (!changed) {
+    // A prior write may have landed without actually taking effect. Never
+    // promote a failed verification to synced on configuration equality.
+    const alreadyInSync = state?.status === "synced" && state.policyRevision === revision;
+    const filteringDisabled = placements.some(({ existing }) =>
+      existing && !existing.useGlobalSettings && !existing.filteringEnabled);
+    if (!changed && alreadyInSync && !filteringDisabled && status.enabled) {
       // The instance already matches the policy — including device state that
       // changed without a policy revision (a DHCP move, a rename). Record the
       // confirmation (lastSyncAt = last verified) and write nothing.
       this.deps.syncState.record({ providerId, policyRevision: revision, lastSyncAt: nowIso(), status: "synced", error: null, appliedRules: allRules });
-      const alreadyInSync = state !== undefined && state.status === "synced" && state.policyRevision === revision;
       return {
         ok: true,
-        outcome: alreadyInSync ? "no_change" : "synced",
+        outcome: "no_change",
         changed: false,
         revision,
         rules: allRules.length,
@@ -450,7 +465,7 @@ export class DnsPolicyEngine {
 
     // ----------------------------------------------------------- verification
     let verification: DnsPolicySyncReport["verification"] = null;
-    if (changed) {
+    if (placements.length > 0) {
       verification = await this.verify(placements);
       if (verification.failures.length > 0) {
         const first = verification.failures[0];
@@ -499,7 +514,7 @@ export class DnsPolicyEngine {
           reason = `check_host error: ${errMessage(e)}`;
         }
         const blocked = isBlockingReason(reason);
-        if (expected === "blocked" ? !blocked : blocked) {
+        if (expected === "blocked" ? !blocked : reason !== "NotFilteredWhiteList") {
           failures.push({ clientName: placement.name, clientIp: ip, domain, expected, actualReason: reason });
         }
       }

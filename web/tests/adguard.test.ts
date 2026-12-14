@@ -720,7 +720,10 @@ describe("AdGuard write wire shapes", () => {
     await p.login();
     await p.addClient("homelan-host-key", ["192.168.1.50"]);
     await p.removeClient("homelan-host-key");
-    expect(JSON.parse(bodies[0]!)).toEqual({ name: "homelan-host-key", ids: ["192.168.1.50"] });
+    expect(JSON.parse(bodies[0]!)).toEqual({
+      name: "homelan-host-key", ids: ["192.168.1.50"],
+      use_global_settings: true, filtering_enabled: true, use_global_blocked_services: true,
+    });
     expect(JSON.parse(bodies[1]!)).toEqual({ name: "homelan-host-key" });
   });
 

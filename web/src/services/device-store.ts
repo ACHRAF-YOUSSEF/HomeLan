@@ -215,8 +215,8 @@ export class DeviceStore {
                     lastScanSubnet: subnet,
                 };
                 this.applyOverlay(record);
+                if (this.persistence) record.id = this.persistence.devices.insert(record);
                 this.devices.set(device.ip, record);
-                this.persistence?.devices.insert(record);
                 this.registerIdentities(record, scannedAt, "scan");
                 if (ambiguityPeer) this.flagAmbiguity(record, ambiguityPeer, ambiguityReason, normMac, scannedAt);
                 report.added.push({ ip: device.ip, hostname: device.hostname ?? null, mac: device.mac ?? null });
@@ -469,8 +469,8 @@ export class DeviceStore {
                     lastScanSubnet: null,
                 };
                 this.applyOverlay(record);
+                if (this.persistence) record.id = this.persistence.devices.insert(record);
                 this.devices.set(record.ip, record);
-                this.persistence?.devices.insert(record);
                 this.registerIdentities(record, seenAt, "router");
                 added += 1;
                 continue;

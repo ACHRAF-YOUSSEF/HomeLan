@@ -21,6 +21,7 @@ import type { ZKTecoService } from "../../services/zkteco-service";
 
 /** Everything a route handler may touch; built once in main.ts. */
 export interface AppContext {
+    peer?: string;
     config: AppConfig;
     engine: EngineClient;
     store: DeviceStore;
@@ -79,11 +80,6 @@ export function bearerToken(request: Request): string | null {
     const header = request.headers.get("Authorization") ?? "";
     const match = /^Bearer\s+(\S+)$/.exec(header);
     return match ? match[1] : null;
-}
-
-/** Stable per-client key for rate limiting (local tool: mostly one client). */
-export function clientKey(request: Request): string {
-    return request.headers.get("X-Forwarded-For")?.split(",")[0].trim() || "localhost";
 }
 
 /** Throws 401 unless the request carries a valid bearer token; returns the session. */

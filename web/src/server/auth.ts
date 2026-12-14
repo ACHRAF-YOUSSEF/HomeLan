@@ -28,7 +28,7 @@ function asRole(value: string): UserRole | null {
  * dump never hands an attacker a working session. Bun.CryptoHasher keeps it
  * synchronous, which lets validate() stay sync on the request path.
  */
-function tokenHash(token: string): string {
+export function tokenHash(token: string): string {
   return new Bun.CryptoHasher("sha256").update(token).digest("hex");
 }
 
@@ -83,12 +83,16 @@ export class AuthService {
     const now = Date.now();
 
     // Simple per-client rate limit against brute force over localhost LAN.
-    const window = this.loginWindows.get(clientKey);
-    if (window && now - window.windowStartMs < LOGIN_WINDOW_MS) {
-      if (window.failures >= MAX_LOGIN_FAILURES_PER_WINDOW) return null;
-    } else {
-      this.loginWindows.set(clientKey, { failures: 0, windowStartMs: now });
+    // Insertion order follows the start of each fixed window.
+    for (const [key, entry] of this.loginWindows) {
+      if (now - entry.windowStartMs < LOGIN_WINDOW_MS) break;
+      this.loginWindows.delete(key);
     }
+    const window = this.loginWindows.get(clientKey) ?? { failures: 0, windowStartMs: now };
+    if (window.failures >= MAX_LOGIN_FAILURES_PER_WINDOW) return null;
+    // Reserve the attempt before awaiting Argon2 so parallel requests share the limit.
+    this.loginWindows.set(clientKey, window);
+    window.failures++;
 
     const user = this.users.findByUsername(username);
     let ok: boolean;
@@ -101,15 +105,13 @@ export class AuthService {
         ok = false;
     }
     if (!ok || !user) {
-      const w = this.loginWindows.get(clientKey)!;
-      w.failures++;
       return null;
     }
 
     const role = asRole(user.role);
     if (!role) return null; // the schema CHECK should make this unreachable; fail closed
 
-    this.loginWindows.delete(clientKey);
+    if (this.loginWindows.get(clientKey) === window) this.loginWindows.delete(clientKey);
 
     const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
       b.toString(16).padStart(2, "0"),

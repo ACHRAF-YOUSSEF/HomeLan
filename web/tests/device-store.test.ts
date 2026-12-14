@@ -156,6 +156,7 @@ describe("DeviceStore identity resolution (commit J)", () => {
         store.setOverlay("10.0.0.5", { name: "Lab NAS" });
         const devices = new DeviceRepo(db);
         const id = devices.idForIp("10.0.0.5");
+        expect(store.get("10.0.0.5")?.id).toBe(id);
         const groups = new GroupRepo(db);
         groups.createGroup("g1", "NAS");
         groups.addMember("g1", "10.0.0.5");
@@ -166,6 +167,7 @@ describe("DeviceStore identity resolution (commit J)", () => {
         expect(store.get("10.0.0.5")).toBeUndefined();
         const moved = store.get("10.0.0.9");
         expect(moved?.mac).toBe(UNIVERSAL);
+        expect(moved?.id).toBe(id);
         expect(moved?.name).toBe("Lab NAS"); // overlay survives the move
         expect(report.added).toHaveLength(0);
         expect(report.changedFields.some((c) => c.includes("10.0.0.5->10.0.0.9"))).toBe(true);

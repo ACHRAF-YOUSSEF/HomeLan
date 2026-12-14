@@ -118,6 +118,7 @@ class FakeDnsSource implements DnsPolicySource {
   }
 
   async addClient(name: string, ids: string[]): Promise<void> {
+    if (this.clients.some((c) => c.ids.some((id) => ids.includes(id)))) throw new Error("duplicate client IP");
     this.clientOps.push(`add:${name}`);
     this.clients.push(makeClient(name, ids));
   }
@@ -447,6 +448,21 @@ describe("DnsPolicyEngine — convergence", () => {
     expect(report.verification).toEqual({ checked: 1, failures: [] });
   });
 
+  test("an unrelated unfiltered response cannot verify an allow rule", async () => {
+    const h = harness();
+    h.source.neverMatch.add("allowed.test");
+    h.devices.insert(device("10.0.0.5"));
+    const targetId = h.devices.idForIp("10.0.0.5")!;
+    h.policies.create({
+      kind: "dns_profile", name: "Allow", createdBy: null,
+      spec: { blockDomains: [], allowDomains: ["allowed.test"] },
+      assignments: [{ targetType: "device", targetId, priority: 0 }],
+    }, "t");
+    const result = await h.engine.reconcile();
+    expect(result.ok).toBe(false);
+    expect(result.verification?.failures[0]?.expected).toBe("allowed");
+  });
+
   test("a failed verification records applied rules and the next run self-heals", async () => {
     const h = harness();
     h.source.neverMatch.add("ads.example.com"); // the rule is written but never enforced
@@ -467,10 +483,15 @@ describe("DnsPolicyEngine — convergence", () => {
     // the run converges without rewriting.
     expect(state.appliedRules).toEqual(h.source.users);
 
+    const stillFailing = await h.engine.reconcile();
+    expect(stillFailing.ok).toBe(false);
+    expect(stillFailing.changed).toBe(false);
+    expect(h.syncState.get(providerId)!.status).toBe("failed");
     h.source.neverMatch.clear(); // the instance starts enforcing
     const healed = await h.engine.reconcile();
     expect(healed.outcome).toBe("synced");
     expect(healed.changed).toBe(false); // rules already match; no rewrite needed
+    expect(healed.verification).toEqual({ checked: 1, failures: [] });
     expect(h.syncState.get(providerId)!.status).toBe("synced");
   });
 
@@ -521,7 +542,7 @@ describe("DnsPolicyEngine — client lifecycle", () => {
     expect(h.source.clients.find((c) => c.name === "office-printer")).toBeDefined();
   });
 
-  test("a renamed device gets a new client; the stale homelan client is removed, never the operator's", async () => {
+  test("a renamed device updates its managed client in place and preserves the operator's client", async () => {
     const h = harness();
     h.source.clients.push(makeClient("printer", ["10.0.0.99"]));
     h.devices.insert(device("10.0.0.5", { name: "Lab PC" }));
@@ -533,8 +554,9 @@ describe("DnsPolicyEngine — client lifecycle", () => {
 
     const report = await h.engine.reconcile();
     expect(report.outcome).toBe("synced");
-    expect(h.source.clientOps).toContain("add:homelan-work-pc");
-    expect(h.source.clientOps).toContain("remove:homelan-lab-pc");
+    expect(h.source.clientOps).toEqual(["add:homelan-lab-pc", "update:homelan-lab-pc->10.0.0.5"]);
+    expect(report.verification).toEqual({ checked: 1, failures: [] });
+    expect(h.source.users).toEqual(["||ads.example.com^$client='homelan-work-pc'"]);
     expect(h.source.clients.map((c) => c.name).sort()).toEqual(["homelan-work-pc", "printer"]);
   });
 
