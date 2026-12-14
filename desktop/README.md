@@ -1,6 +1,6 @@
 # Homelan Desktop
 
-A Tauri v2 app for Arch Linux x86_64. The desktop binary runs the existing
+A Tauri v2 app for Linux, Windows, and macOS. The desktop binary runs the existing
 Rust engine in-process and starts a compiled Bun server beside it. The server
 contains the web dashboard, SQLite migrations and runtime dependencies.
 Docker, a Bun installation and a separate server are unnecessary at runtime.
@@ -8,11 +8,14 @@ The CLI and Compose stack remain independent.
 
 ## Run
 
-Open `src-tauri/target/release/homelan-desktop` after a release build.
-Keep `homelan-server` in the same directory. Only the desktop binary should
-be launched. GTK 3 and WebKitGTK 4.1 must be installed.
+Open the installed **Homelan** app or run the Linux AppImage. For a local
+binary build, open `src-tauri/target/release/homelan-desktop` (add `.exe`
+on Windows). Keep `homelan-server` beside it. Launch only the desktop binary.
+Linux packages require GTK 3 and WebKitGTK 4.1. Windows needs WebView2 and
+[Npcap](https://npcap.com/#download) installed in WinPcap-compatible mode
+to provide `Packet.dll`. The Windows installer does not redistribute Npcap.
 
-For an application menu entry, install the locally built Arch package
+On Arch Linux, install the locally built package
 from the repository root and open **Homelan** in your launcher.
 
 ```sh
@@ -42,20 +45,61 @@ does not inherit accounts, integrations, history or passwords from Docker.
   Do not run the graphical app as root.
 - AdGuard Home and supported routers remain external, optional services.
   Connecting them is a separate step in the dashboard.
+- The engine currently enumerates interfaces and detects the default gateway
+  on Linux only. On macOS and Windows, automatic interface selection and
+  features depending on that information are limited.
 
-## Develop and build
+## Build prerequisites
 
-Use Rust 1.89 or newer, Bun 1.4.3 or compatible, GTK 3, WebKitGTK 4.1,
-librsvg, pkgconf and the Arch base-devel toolchain. The desktop directory
-has separate Cargo and Bun locks so headless builds keep their existing
-dependencies. From the repository root run the following.
+Build on the destination OS with matching native Rust and Bun architectures.
+Use Rust stable (1.89 or newer), Bun 1.4.3 or compatible, and the platform's
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+
+- **Windows** uses MSVC with C++ build tools. Extract the [Npcap SDK](https://npcap.com/#download)
+  and set `$env:NPCAP_SDK_DIR = 'C:\path\to\npcap-sdk'` in PowerShell.
+  The directory should contain `Lib\x64\Packet.lib` for x64 builds.
+- **macOS** uses Xcode Command Line Tools. Build separately on Apple Silicon
+  and Intel so the bundled Bun runtime matches the app architecture.
+- **Linux** needs GTK 3, WebKitGTK 4.1, librsvg, pkg-config and native build
+  tools. Arch packaging uses `makepkg` from pacman with base-devel installed.
+  For broad compatibility, build on the [oldest supported Linux base](https://v2.tauri.app/distribute/appimage/).
+  Binaries built on Arch can require a newer glibc than your target distro.
+
+Install both dependency sets from the repository root.
 
 ```sh
-(cd web && bun install --frozen-lockfile)
+bun install --frozen-lockfile --cwd web
 cd desktop
 bun install --frozen-lockfile
-bun run dev
 ```
+
+## Package
+
+Run these commands from `desktop/`. Each package command builds both
+executables and writes the installers under `src-tauri/target/release/bundle/`.
+
+| Build host | Command | Output |
+| --- | --- | --- |
+| Windows | `bun run package:windows` | `nsis/*.exe` and `msi/*.msi` |
+| macOS | `bun run package:macos` | `macos/Homelan.app` and `dmg/*.dmg` |
+| Linux | `bun run package:linux` | DEB, RPM and AppImage together |
+| Linux | `bun run package:deb` | `deb/*.deb` for Debian and Ubuntu |
+| Linux | `bun run package:rpm` | `rpm/*.rpm` for Fedora and other RPM distributions |
+| Linux | `bun run package:appimage` | `appimage/*.AppImage` |
+| Arch Linux | `bun run package:arch` | `pacman/*.pkg.tar.zst` |
+
+`bun run build:binary` compiles the native executables without installers.
+`bun run build` selects the host package group. On Arch it retains the
+existing tarball and PKGBUILD output. Use `package:arch` to also run makepkg.
+
+To build on hosted machines, run **Desktop packages** from GitHub Actions.
+The [manual workflow](../.github/workflows/desktop.yml) builds Windows x64,
+Intel and Apple Silicon macOS, and Linux x64 on Ubuntu 22.04. It uploads
+installers as workflow artifacts and publishes no release. Windows builds
+are unsigned and macOS uses ad hoc signing for testing. Configure trusted
+signing and macOS notarization separately before public distribution.
+
+## Develop and test
 
 Use `bun dev` for development. It disables Tauri's static file server so
 the startup page uses the same trusted app origin as the packaged build.
@@ -63,18 +107,15 @@ Plain `tauri dev` serves that page over HTTP, which the navigation policy blocks
 
 The launch hook compiles the dashboard and sidecar. Restart the development
 command after editing the shared TypeScript, CSS or migrations to re-embed
-them. For checks and a local pacman package, run these commands in `desktop/`.
+them. Run these checks in `desktop/`.
 
 ```sh
 bun run test
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-bun run package:arch
 ```
 
-`bun run build` produces the release executable, companion server, pacman
-archive and PKGBUILD. `bun run package:arch` also runs makepkg to produce
-the installable package. Neither command installs it. The smoke test uses
+The package tests check format selection and host mismatches. The smoke test uses
 a temporary database and the real compiled server. It checks asset embedding,
 first-run access, login, persistence, origin checks and parent-pipe shutdown.
 The native test checks the window navigation policy.

@@ -4,7 +4,7 @@ A lightweight, dependency-minimal CLI for local network discovery and monitoring
 
 Discover devices on your subnet, check TCP ports, inspect your own network configuration, record scan history and diff it over time.
 
-For a standalone app on Arch Linux, see [Homelan Desktop (Tauri v2)](desktop/README.md).
+For standalone Windows, macOS, and Linux builds, see [Homelan Desktop (Tauri v2)](desktop/README.md).
 It bundles the Rust engine, Bun server, dashboard and migrations, and keeps
 its database separate from the CLI and Docker Compose installations.
 
