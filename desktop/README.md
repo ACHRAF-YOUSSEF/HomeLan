@@ -94,8 +94,11 @@ existing tarball and PKGBUILD output. Use `package:arch` to also run makepkg.
 
 To build on hosted machines, run **Desktop packages** from GitHub Actions.
 The [manual workflow](../.github/workflows/desktop.yml) builds Windows x64,
-Intel and Apple Silicon macOS, and Linux x64 on Ubuntu 22.04. It uploads
-installers as workflow artifacts and publishes no release. Windows builds
+Intel and Apple Silicon macOS, and Linux x64 on Ubuntu 22.04. It also
+packages the Linux build with makepkg in an Arch container. Download the
+installers from the run's **Artifacts** section. Each platform also gets
+a native archive with the desktop app and its server together. The Arch
+package has its own artifact. No release is published. Windows builds
 are unsigned and macOS uses ad hoc signing for testing. Configure trusted
 signing and macOS notarization separately before public distribution.
 
@@ -115,7 +118,11 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-The package tests check format selection and host mismatches. The smoke test uses
+The package tests check format selection and host mismatches. CI extracts
+the server from each Linux package and the Windows MSI and tests the server
+inside each macOS app. To test an extracted server locally, set
+`HOMELAN_TEST_SERVER` to its absolute path and run `bun test smoke.test.ts`.
+The smoke test uses
 a temporary database and the real compiled server. It checks asset embedding,
 first-run access, login, persistence, origin checks and parent-pipe shutdown.
 The native test checks the window navigation policy.

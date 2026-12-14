@@ -232,9 +232,7 @@ fn platform_interfaces() -> Vec<InterfaceInfo> {
 pub fn hosts_file_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     return Some(
-        std::env::var("SystemRoot")
-            .ok()?
-            .join(r"System32\drivers\etc\hosts"),
+        PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\drivers\etc\hosts"),
     );
 
     #[cfg(not(target_os = "windows"))]

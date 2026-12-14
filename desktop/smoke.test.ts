@@ -6,23 +6,22 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const triple = Bun.spawnSync(["rustc", "-vV"]).stdout.toString().match(/^host: (.+)$/m)![1];
-const binary = process.env.HOMELAN_TEST_PACKAGED === "1"
-  ? resolve(import.meta.dir, "src-tauri/target/release", process.platform === "darwin"
-    ? "bundle/macos/Homelan.app/Contents/MacOS/homelan-server"
-    : process.platform === "win32" ? "homelan-server.exe" : "homelan-server")
-  : resolve(import.meta.dir, "src-tauri/binaries/homelan-server-" + triple + (process.platform === "win32" ? ".exe" : ""));
+// CI supplies the server from the installer under test. Local tests use prepare.ts's output.
+const binary = process.env.HOMELAN_TEST_SERVER
+  ?? resolve(import.meta.dir, "src-tauri/binaries/homelan-server-" + triple + (process.platform === "win32" ? ".exe" : ""));
+const systemEnv = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {};
 
 test("compiled server boots offline, protects setup, reopens the same DB and exits on EOF", async () => {
   const data = mkdtempSync(join(tmpdir(), "homelan-sidecar-"));
   const password = randomBytes(16).toString("hex");
   try {
-    const direct = Bun.spawnSync([binary], { cwd: data, env: {}, timeout: 3000 });
+    const direct = Bun.spawnSync([binary], { cwd: data, env: systemEnv, timeout: 3000 });
     expect(direct.exitCode).toBe(1);
     expect(direct.stderr.toString()).toContain("homelan-desktop");
     for (const mode of ["setup", "login"]) {
       const key = randomBytes(32).toString("hex");
       const child = Bun.spawn([binary], {
-        cwd: data, env: { PORTWATCH_DATA_DIR: data, HOMELAN_DESKTOP_KEY: key },
+        cwd: data, env: { ...systemEnv, PORTWATCH_DATA_DIR: data, HOMELAN_DESKTOP_KEY: key },
         stdin: "pipe", stdout: "pipe", stderr: "inherit",
       });
       try {
