@@ -95,8 +95,16 @@ beforeAll(async () => {
 
     logFile = join(tmpdir(), `pw-v1-server-${port}-${Date.now()}.log`);
     const fd = openSync(logFile, "w");
+    // Hermetic env: neutralise any deployment .env engine wiring (the spawned
+    // process auto-loads it; existing env beats .env, empty → unconfigured).
     proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "server", "main.ts")], {
-        env: { ...process.env, PORT: String(port), PORTWATCH_DATA_DIR: dataDir },
+        env: {
+            ...process.env,
+            HOMELAN_ENGINE_URL: "",
+            HOMELAN_ENGINE_TOKEN: "",
+            PORT: String(port),
+            PORTWATCH_DATA_DIR: dataDir,
+        },
         stdout: fd,
         stderr: fd,
     });

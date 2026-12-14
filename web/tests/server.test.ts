@@ -41,8 +41,19 @@ async function waitUntilHealthy(baseUrl: string, timeoutMs: number): Promise<boo
 function spawnServer(onPort: number, onDataDir: string, env: Record<string, string>): { proc: ReturnType<typeof Bun.spawn>; logFile: string } {
     const logFile = join(tmpdir(), `pw-server-${onPort}-${Date.now()}.log`);
     const fd = openSync(logFile, "w");
+    // Hermetic env: a deployment .env at the repo root (Bun auto-loads it in
+    // the spawned process too) must not leak engine wiring into tests that
+    // assert the honest no-engine state. Existing env beats .env, so empty
+    // strings neutralise both; config.ts maps empty to null → unconfigured.
     const spawned = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "server", "main.ts")], {
-        env: { ...process.env, PORT: String(onPort), PORTWATCH_DATA_DIR: onDataDir, ...env },
+        env: {
+            ...process.env,
+            HOMELAN_ENGINE_URL: "",
+            HOMELAN_ENGINE_TOKEN: "",
+            PORT: String(onPort),
+            PORTWATCH_DATA_DIR: onDataDir,
+            ...env,
+        },
         stdout: fd,
         stderr: fd,
     });
