@@ -3,10 +3,18 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "tauri dev",
-    "build": "tauri build --ci --bundles pacman -- --locked",
-    "package:arch": "bun run build && cd src-tauri/target/release/bundle/pacman && makepkg --force --noconfirm",
-    "test": "bun run prepare.ts && bun test smoke.test.ts && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "dev": "tauri dev --no-dev-server",
+    "test:display": "xvfb-run -a -s '-screen 0 1350x940x24' dbus-run-session -- bash test-display.sh",
+    "build": "bun run package.ts",
+    "build:binary": "tauri build --ci --no-bundle -- --locked",
+    "package:windows": "bun run package.ts windows",
+    "package:macos": "bun run package.ts macos",
+    "package:linux": "bun run package.ts linux",
+    "package:deb": "bun run package.ts deb",
+    "package:rpm": "bun run package.ts rpm",
+    "package:appimage": "bun run package.ts appimage",
+    "package:arch": "bun run package.ts arch",
+    "test": "bun run prepare.ts && bun test package.test.ts smoke.test.ts && cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "tauri": "tauri"
   },
   "devDependencies": {

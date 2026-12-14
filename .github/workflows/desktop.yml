@@ -1,0 +1,78 @@
+name: Desktop packages
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux
+          - runner: windows-2022
+            target: windows
+          - runner: macos-15
+            target: macos
+          - runner: macos-15-intel
+            target: macos
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Select stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf file rpm
+      - name: Prepare Windows packet library
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP npcapsdk.zip
+          $sdk = Join-Path $env:RUNNER_TEMP npcapsdk
+          Invoke-WebRequest https://npcap.com/dist/npcap-sdk-1.17.zip -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'ab7e1a6cb8d07427e0071ec11be380bd9d2bb19ae6ab3f5ede0698c301638258') {
+            throw 'Npcap SDK checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $sdk
+          "NPCAP_SDK_DIR=$sdk" >> $env:GITHUB_ENV
+      - name: Use ad hoc signing for macOS test builds
+        if: runner.os == 'macOS'
+        run: echo 'APPLE_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
+      - name: Install locked dependencies
+        run: |
+          bun install --frozen-lockfile --cwd ../web
+          bun install --frozen-lockfile
+      - name: Build native installers
+        run: bun run package:${{ matrix.target }}
+      - name: Verify package selection and compiled server
+        env:
+          HOMELAN_TEST_PACKAGED: "1"
+        run: bun test package.test.ts smoke.test.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Homelan-${{ matrix.runner }}-${{ runner.arch }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/release/bundle/deb/*.deb
+            desktop/src-tauri/target/release/bundle/rpm/*.rpm
+            desktop/src-tauri/target/release/bundle/appimage/*.AppImage

@@ -57,6 +57,10 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
+Use `bun dev` for development. It disables Tauri's static file server so
+the startup page uses the same trusted app origin as the packaged build.
+Plain `tauri dev` serves that page over HTTP, which the navigation policy blocks.
+
 The launch hook compiles the dashboard and sidecar. Restart the development
 command after editing the shared TypeScript, CSS or migrations to re-embed
 them. For checks and a local pacman package, run these commands in `desktop/`.
@@ -74,4 +78,8 @@ the installable package. Neither command installs it. The smoke test uses
 a temporary database and the real compiled server. It checks asset embedding,
 first-run access, login, persistence, origin checks and parent-pipe shutdown.
 The native test checks the window navigation policy.
+
+On Linux, `bun run test:display` launches `bun dev` on a private Xvfb
+display and checks that the database initializes and the window paints.
+It needs xvfb-run, xauth, dbus-run-session, xdotool and ImageMagick.
 

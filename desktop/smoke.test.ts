@@ -6,7 +6,11 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const triple = Bun.spawnSync(["rustc", "-vV"]).stdout.toString().match(/^host: (.+)$/m)![1];
-const binary = resolve(import.meta.dir, "src-tauri/binaries/homelan-server-" + triple + (process.platform === "win32" ? ".exe" : ""));
+const binary = process.env.HOMELAN_TEST_PACKAGED === "1"
+  ? resolve(import.meta.dir, "src-tauri/target/release", process.platform === "darwin"
+    ? "bundle/macos/Homelan.app/Contents/MacOS/homelan-server"
+    : process.platform === "win32" ? "homelan-server.exe" : "homelan-server")
+  : resolve(import.meta.dir, "src-tauri/binaries/homelan-server-" + triple + (process.platform === "win32" ? ".exe" : ""));
 
 test("compiled server boots offline, protects setup, reopens the same DB and exits on EOF", async () => {
   const data = mkdtempSync(join(tmpdir(), "homelan-sidecar-"));

@@ -5,8 +5,12 @@ import { resolve } from "node:path";
 // installs it beside the application under its unqualified name.
 const root = import.meta.dir;
 const rust = Bun.spawnSync(["rustc", "-vV"]);
-const target = rust.stdout.toString().match(/^host: (.+)$/m)?.[1];
-if (!target || (process.env.TAURI_ENV_TARGET_TRIPLE && process.env.TAURI_ENV_TARGET_TRIPLE !== target)) {
+const target = rust.stdout.toString().match(/^host: (.+)$/m)?.[1]?.trim();
+const arch = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : undefined;
+if (!arch || !target?.startsWith(arch + "-")) {
+  throw new Error("Use Bun and Rust builds for the same CPU architecture (x64 or arm64).");
+}
+if (process.env.TAURI_ENV_TARGET_TRIPLE && process.env.TAURI_ENV_TARGET_TRIPLE !== target) {
   throw new Error("Build on the target OS and architecture to include a native Bun runtime.");
 }
 const binary = resolve(root, "src-tauri/binaries/homelan-server-" + target + (process.platform === "win32" ? ".exe" : ""));
