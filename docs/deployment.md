@@ -96,9 +96,15 @@ the same `HOMELAN_ENGINE_*` variables.)
 
 ## Security notes
 
-- Containers run as UID 10001 with read-only root filesystems and
-  `no-new-privileges`. Compose drops all capabilities and requests only
-  `NET_RAW` for the engine. Check effective capabilities separately.
+- Containers run with read-only root filesystems and `no-new-privileges`.
+  The dashboard runs non-root (UID 10001). The engine runs as UID 0
+  *inside its container* with all capabilities dropped except `NET_RAW`:
+  Docker/runc grants `cap_add` capabilities as effective only to the root
+  container user, and the two exec-time routes for non-root processes
+  (file capabilities, ambient capabilities) are blocked by
+  `no-new-privileges` or unsupported by compose. Root-in-container is
+  scoped: no host mounts, no host PID, no socket, effective set exactly
+  `{NET_RAW}`. Analysis in `HOMELAN_BUILD_VERIFICATION_REPORT.md` §H.
 - The engine requires a bearer token (≥16 chars) on every request including
   health, and refuses to start without an explicit bind address. Never set
   `HOMELAN_ENGINE_BIND=0.0.0.0`.
@@ -112,9 +118,12 @@ the same `HOMELAN_ENGINE_*` variables.)
 - AdGuard Home is external. DNS policies require explicit write control
   and only affect queries that reach that resolver. Check filtering settings
   on previously created clients before relying on policy enforcement.
-- Optional capture can fail even with a healthy engine when the non-root
-  process lacks effective `NET_RAW`. Visibility is limited to frames observed
-  on the selected interface.
+- Optional capture requires the engine container to hold effective
+  `NET_RAW` (verified 2026-12-14 after the root-in-container fix; check
+  `CapEff` inside the container after any runtime upgrade — Docker's
+  capability model for non-root users silently inert-izes `cap_add`).
+  Visibility is limited to frames observed on the selected interface
+  (broadcast/multicast plus this host's own unicast on a switched LAN).
 - Router writes require explicit configuration and provider support.
 - No user-management API yet: rotating the admin password means editing the
   SQLite users table directly.

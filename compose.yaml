@@ -8,9 +8,15 @@
 # AdGuard Home is configured separately through the dashboard.
 #
 # Security rules (audit §9/§10): no privileged containers, no docker socket,
-# no host PID, no NET_ADMIN, non-root uids (10001), all capabilities dropped,
-# read-only root filesystems, secrets only via .env (gitignored), image tags
-# pinned here (pin digests at release time).
+# no host PID, no NET_ADMIN, all capabilities dropped except the single
+# approved exception, read-only root filesystems, secrets only via .env
+# (gitignored), image tags pinned here (pin digests at release time). The
+# dashboard runs non-root (uid 10001). The engine runs as uid 0 INSIDE its
+# container: Docker/runc grants cap_add capabilities as effective/permitted
+# only to the root container user — file capabilities are blocked by
+# no-new-privileges and ambient capabilities are not exposed by compose —
+# so root-with-exactly-NET_RAW is the minimal working model. See
+# HOMELAN_BUILD_VERIFICATION_REPORT.md section H (audit §10 deviation).
 #
 # Single approved capability exception (audit §10): the engine gets NET_RAW —
 # and nothing else — for optional packet capture. The application drops the
@@ -50,8 +56,10 @@ services:
     cap_drop:
       - ALL
     # audit §10 single exception: NET_RAW lets the Phase 4 capture module read
-    # raw frames from the host network (network_mode: host above) if effective.
-    # Everything else remains dropped.
+    # raw frames from the host network (network_mode: host above). It is
+    # effective because the engine's container user is uid 0 (Dockerfile;
+    # report section H) — for a non-root user this entry stays inert in the
+    # bounding set. Everything else remains dropped.
     cap_add:
       - NET_RAW
     security_opt:

@@ -126,8 +126,11 @@ securely and remove the file. Existing accounts keep their stored hashes.
 ### Docker deployment
 
 The recommended way to run the platform is Docker Compose — two services
-(`homelan/engine` + `homelan/dashboard`), non-root, hardened, secrets via
-`.env` only:
+(`homelan/engine` + `homelan/dashboard`), hardened, secrets via `.env`
+only. The dashboard runs non-root; the engine runs as uid 0 inside its
+container with exactly one capability (`NET_RAW`), because Docker grants
+`cap_add` as effective only to the root container user (details:
+`HOMELAN_BUILD_VERIFICATION_REPORT.md` §H):
 
 ```sh
 cp .env.example .env    # then set HOMELAN_ENGINE_TOKEN (openssl rand -hex 32)
