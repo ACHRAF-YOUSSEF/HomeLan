@@ -42,7 +42,7 @@ export async function handleDiscover(request: Request, ctx: AppContext): Promise
     }
     const timeoutSeconds = validatedTimeout(body.timeout, 1);
     const result: DiscoverResult = await ctx.engine.discover(subnet, timeoutSeconds);
-    const report = ctx.store.applyScan(result.subnet, result.scanned_at, result.devices);
+    const report = ctx.store.applyScan(result.subnet, result.scanned_at, result.devices, "engine");
     ctx.hub.broadcast("scan", report);
     return jsonResponse(result);
 }
