@@ -1,6 +1,9 @@
 name: Desktop packages
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -29,6 +32,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check the release tag against the desktop version
+        if: github.event_name == 'release' && runner.os == 'Linux'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(jq -er .version src-tauri/tauri.conf.json)
+          if [[ "${TAG#v}" != "$version" || "$(jq -er .version package.json)" != "$version" ]]; then
+            echo "::error::Use release tag v$version and matching desktop package versions."
+            exit 1
+          fi
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
@@ -116,3 +129,37 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           path: desktop/src-tauri/target/release/bundle/pacman/*.pkg.tar.zst
+
+  publish:
+    name: Attach desktop downloads to release
+    if: github.event_name == 'release'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Homelan-*
+          merge-multiple: true
+          path: packages
+      - name: Verify the download set and create SHA-256 checksums
+        working-directory: packages
+        run: |
+          shopt -s failglob
+          files=(*.exe *.msi Homelan-Windows-*.zip *_aarch64.dmg *_x64.dmg
+                 Homelan-macOS-ARM64.zip Homelan-macOS-X64.zip *.deb *.rpm
+                 *.AppImage *.tar.gz *.pkg.tar.zst)
+          test "${#files[@]}" -eq 12
+          for file in "${files[@]}"; do test -s "$file"; done
+          mkdir ../downloads
+          mv -- "${files[@]}" ../downloads/
+          cd ../downloads
+          sha256sum -- * > SHA256SUMS
+      - name: Upload tested packages and checksums
+        working-directory: downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*

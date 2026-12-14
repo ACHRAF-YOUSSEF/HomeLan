@@ -92,15 +92,25 @@ executables and writes the installers under `src-tauri/target/release/bundle/`.
 `bun run build` selects the host package group. On Arch it retains the
 existing tarball and PKGBUILD output. Use `package:arch` to also run makepkg.
 
-To build on hosted machines, run **Desktop packages** from GitHub Actions.
-The [manual workflow](../.github/workflows/desktop.yml) builds Windows x64,
+## GitHub Actions and releases
+
+The [Desktop packages workflow](../.github/workflows/desktop.yml) builds Windows x64,
 Intel and Apple Silicon macOS, and Linux x64 on Ubuntu 22.04. It also
 packages the Linux build with makepkg in an Arch container. Download the
 installers from the run's **Artifacts** section. Each platform also gets
 a native archive with the desktop app and its server together. The Arch
-package has its own artifact. No release is published. Windows builds
-are unsigned and macOS uses ad hoc signing for testing. Configure trusted
-signing and macOS notarization separately before public distribution.
+package has its own artifact.
+
+- Run **Desktop packages** manually for test artifacts only.
+- Publish a GitHub release or prerelease at a tag matching the desktop
+  version, such as `v0.1.0`. Publishing starts the builds. Once all four
+  runners pass, the workflow attaches all 12 downloads and `SHA256SUMS`
+  to that release. A tag push or a saved draft alone does not trigger it.
+- To verify a download on Linux, put it beside `SHA256SUMS` and run
+  `sha256sum --check --ignore-missing SHA256SUMS`.
+
+Windows builds are unsigned and macOS uses ad hoc signing for testing.
+Configure trusted signing and macOS notarization before stable distribution.
 
 ## Develop and test
 
